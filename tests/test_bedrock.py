@@ -1054,6 +1054,66 @@ def _safeguard_results(tool_uses):
     return [{"type": "dangerous_tool_use", "status": {"type": "available", "tool_uses": tool_uses}}]
 
 
+class TestMidConversationSystemMessage:
+    """Converse has no system role inside ``messages``, and Bedrock caches in the order
+    tools, system, messages. A mid-conversation system message must therefore reach
+    Converse as text at its place in the conversation: moved into ``system`` it would
+    change the prefix and the whole message history would be written to the cache again."""
+
+    NOTICE = {"role": "system", "content": [{"type": "text", "text": "Background task finished.",
+                                              "cache_control": {"type": "ephemeral"}}]}
+
+    @staticmethod
+    def _tool_turn(tool_id):
+        tool_use = {"type": "tool_use", "id": tool_id, "name": "Read", "input": {}}
+        tool_result = {"type": "tool_result", "tool_use_id": tool_id, "content": "output"}
+        return [{"role": "assistant", "content": [tool_use]}, {"role": "user", "content": [tool_result]}]
+
+    @staticmethod
+    def _converse(messages):
+        from ttllm.schemas.anthropic import MessagesRequest
+        from ttllm.core.adapters.anthropic import request_to_internal
+        wire = {
+            "model": "claude-sonnet",
+            "max_tokens": 16,
+            "system": [{"type": "text", "text": "Base prompt.", "cache_control": {"type": "ephemeral"}}],
+            "tools": [{"name": "Read", "description": "Read a file.", "input_schema": {"type": "object"}}],
+            "messages": messages,
+        }
+        internal = request_to_internal(MessagesRequest.model_validate(wire), _make_model())
+        return build_converse_request(internal, _make_model())
+
+    @staticmethod
+    def _cached_content(params):
+        """What Bedrock caches, in cache order, without the cachePoint markers."""
+        blocks = [("tools", b) for b in params["toolConfig"]["tools"]]
+        blocks += [("system", b) for b in params["system"]]
+        blocks += [(m["role"], b) for m in params["messages"] for b in m["content"]]
+        return [b for b in blocks if "cachePoint" not in b[1]]
+
+    def test_text_and_cache_point_follow_the_tool_result(self):
+        params = self._converse([{"role": "user", "content": "q"}, *self._tool_turn("t1"), self.NOTICE])
+        last = params["messages"][-1]
+        assert last["role"] == "user"
+        assert "toolResult" in last["content"][0]
+        assert last["content"][1:] == [
+            {"text": "<system-reminder>\nBackground task finished.\n</system-reminder>"},
+            {"cachePoint": {"type": "default"}},
+        ]
+        assert params["system"] == [{"text": "Base prompt."}, {"cachePoint": {"type": "default"}}]
+
+    def test_a_new_system_message_leaves_the_cached_prefix_unchanged(self):
+        """Three consecutive requests of one conversation. The system message arrives in
+        the second and is history in the third. Each request must extend the one before:
+        nothing already sent may change. Where the cache point lands is checked above."""
+        first = [{"role": "user", "content": "q"}, *self._tool_turn("t1")]
+        second = [*first, *self._tool_turn("t2"), self.NOTICE]
+        third = [*second, *self._tool_turn("t3")]
+        sent = [self._cached_content(self._converse(m)) for m in (first, second, third)]
+        assert sent[1][: len(sent[0])] == sent[0]
+        assert sent[2][: len(sent[1])] == sent[1]
+
+
 class TestSafeguards:
     """Anthropic ``safeguards`` (Claude Code auto mode's server-side classifier) are
     forwarded through Converse's additional fields; results come back keyed by the model's

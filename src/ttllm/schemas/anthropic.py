@@ -289,7 +289,8 @@ ToolChoice = ToolChoiceAuto | ToolChoiceAny | ToolChoiceTool | ToolChoiceNone
 class Message(BaseModel):
     # "system" is accepted mid-array for Anthropic's mid-conversation system
     # messages (beta mid-conversation-system-2026-04-07). Bedrock Converse has no
-    # inline system role, so the translator lifts these into the top-level system.
+    # inline system role, so the input adapter appends their text to the user
+    # message they follow.
     role: Literal["user", "assistant", "system"]
     content: str | list[ContentBlock]
 

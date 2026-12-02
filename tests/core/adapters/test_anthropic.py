@@ -153,50 +153,56 @@ class TestRequestToInternal:
             TextPart(text="dynamic per-request tail", cache_control=False),
         ]
 
-    def test_mid_conversation_system_lifted(self):
-        request = _make_request(
-            messages=[
-                Message(role="user", content="Hello"),
-                Message(role="system", content="Terse mode enabled."),
-                Message(role="user", content="Continue"),
-            ]
-        )
-        internal = request_to_internal(request, _make_model())
-        assert internal.system == [TextPart(text="Terse mode enabled.")]
-        assert [m.role for m in internal.messages] == ["user", "user"]
-
-    def test_mid_conversation_system_appended_after_top_level(self):
+    def test_mid_conversation_system_joins_the_user_message_it_follows(self):
         request = _make_request(
             system="Base prompt.",
             messages=[
-                Message(role="user", content="Hi"),
-                Message(role="system", content="Switch to JSON output."),
+                Message(role="user", content="Hello"),
+                Message(role="system", content="Terse mode enabled."),
             ],
         )
         internal = request_to_internal(request, _make_model())
-        assert internal.system == [
-            TextPart(text="Base prompt."),
-            TextPart(text="Switch to JSON output."),
+        assert internal.system == [TextPart(text="Base prompt.")]
+        assert [m.role for m in internal.messages] == ["user"]
+        assert internal.messages[0].content == [
+            TextPart(text="Hello"),
+            TextPart(text="<system-reminder>\nTerse mode enabled.\n</system-reminder>"),
         ]
 
-    def test_mid_conversation_system_stays_uncached_after_cached_top_level(self):
-        """A cached top-level system prompt followed by a later mid-conversation
-        system message (typically per-turn dynamic content) must not be folded into
-        the same cached span as the top-level block."""
+    def test_mid_conversation_system_goes_after_tool_results(self):
+        """Tool results must stay first in a user message."""
+        request = _make_request(
+            messages=[
+                Message(role="user", content="q"),
+                Message(role="assistant", content=[ToolUseBlock(id="tu_1", name="Read", input={})]),
+                Message(role="user", content=[ToolResultBlock(tool_use_id="tu_1", content="output")]),
+                Message(role="system", content="Background task finished."),
+            ]
+        )
+        internal = request_to_internal(request, _make_model())
+        assert internal.system is None
+        assert [p.type for p in internal.messages[-1].content] == ["tool_result", "text"]
+
+    def test_mid_conversation_system_keeps_its_cache_marker(self):
+        """Claude Code puts the cache breakpoint on the trailing system message. It must
+        stay on that text, not move into the system prompt."""
         request = _make_request(
             system=[TextBlock(text="Base prompt.", cache_control={"type": "ephemeral"})],
             messages=[
                 Message(role="user", content="Hi"),
-                Message(role="system", content="Switch to JSON output."),
+                Message(
+                    role="system",
+                    content=[TextBlock(text="Switch to JSON output.", cache_control={"type": "ephemeral"})],
+                ),
             ],
         )
         internal = request_to_internal(request, _make_model())
-        assert internal.system == [
-            TextPart(text="Base prompt.", cache_control=True),
-            TextPart(text="Switch to JSON output.", cache_control=False),
-        ]
+        assert internal.system == [TextPart(text="Base prompt.", cache_control=True)]
+        assert internal.messages[0].content[-1] == TextPart(
+            text="<system-reminder>\nSwitch to JSON output.\n</system-reminder>", cache_control=True
+        )
 
-    def test_system_message_block_content_flattened(self):
+    def test_mid_conversation_system_blocks_joined_into_one_part(self):
         request = _make_request(
             messages=[
                 Message(role="user", content="Hi"),
@@ -204,7 +210,36 @@ class TestRequestToInternal:
             ]
         )
         internal = request_to_internal(request, _make_model())
-        assert internal.system == [TextPart(text="Line A\nLine B")]
+        assert internal.messages[0].content[-1] == TextPart(
+            text="<system-reminder>\nLine A\nLine B\n</system-reminder>"
+        )
+
+    def test_system_message_without_text_adds_nothing(self):
+        """Claude Code sends effort changes as a system message with empty content."""
+        request = MessagesRequest.model_validate({
+            "model": "claude-sonnet",
+            "max_tokens": 1024,
+            "messages": [
+                {"role": "user", "content": "Hi"},
+                {"role": "system", "content": [], "output_config": {"effort": "high"}},
+            ],
+        })
+        internal = request_to_internal(request, _make_model())
+        assert internal.system is None
+        assert internal.messages[0].content == [TextPart(text="Hi")]
+
+    @pytest.mark.parametrize(
+        "before", [[], [Message(role="user", content="Hi"), Message(role="assistant", content="Hello")]]
+    )
+    def test_system_message_not_after_a_user_message_is_lifted(self, before):
+        """First in ``messages`` or after an assistant turn: no user message to join."""
+        request = _make_request(
+            system="Base prompt.",
+            messages=[*before, Message(role="system", content="Be terse."), Message(role="user", content="Go")],
+        )
+        internal = request_to_internal(request, _make_model())
+        assert internal.system == [TextPart(text="Base prompt."), TextPart(text="Be terse.")]
+        assert internal.messages[-1].content == [TextPart(text="Go")]
 
     def test_tool_result_str_content_normalized_to_list(self):
         request = _make_request(
