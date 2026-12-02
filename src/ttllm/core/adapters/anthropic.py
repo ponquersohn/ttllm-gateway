@@ -260,34 +260,55 @@ def _message_system_text(msg: Message) -> str:
     return "\n".join(b.text for b in msg.content if isinstance(b, TextBlock))
 
 
-def _flatten_system(request: MessagesRequest) -> list[TextPart] | None:
-    """Returns the system content as an ordered list of parts: top-level ``system``
-    blocks first, then each inline ``role="system"`` message's text, in conversation
-    order -- matching today's Bedrock ordering. Each part keeps its own
+def _system_and_messages(request: MessagesRequest) -> tuple[list[TextPart] | None, list[InternalMessage]]:
+    """Split the wire request into ``InternalRequest.system`` and ``InternalRequest.messages``.
+
+    Top-level ``system`` blocks become the system parts. Each keeps its own
     ``cache_control``, so a cache breakpoint on one block never silently swallows
-    whatever comes after it (a trailing uncached top-level block, or a later
-    mid-conversation system message) into the same cached span."""
-    parts: list[TextPart] = []
+    whatever comes after it into the same cached span.
+
+    A mid-conversation ``role="system"`` message stays at its position in the
+    conversation: its text is appended to the user message it follows, after that
+    message's own content (tool results stay first), and keeps its cache marker.
+    Lifting it into ``system`` would change the system prompt, which providers cache
+    ahead of every message, so each new system message would invalidate the cached
+    conversation history.
+
+    The Anthropic API requires a mid-conversation system message to follow a user
+    message (or an assistant turn that ends in a server tool result). One found
+    anywhere else, first in ``messages`` or after an assistant turn, has no user
+    message to join. It is lifted into ``system`` as before, which moves it ahead of
+    the conversation.
+    """
+    system: list[TextPart] = []
     if request.system:
         if isinstance(request.system, str):
-            parts.append(TextPart(text=request.system))
+            system.append(TextPart(text=request.system))
         else:
             for block in request.system:
-                parts.append(TextPart(text=block.text, cache_control=bool(block.cache_control)))
+                system.append(TextPart(text=block.text, cache_control=bool(block.cache_control)))
+
+    messages: list[InternalMessage] = []
     for msg in request.messages:
-        if msg.role == "system":
-            text = _message_system_text(msg)
-            if text:
-                # A marker on any block within this system message means "cache the
-                # prefix through this message" -- same promotion rule used for
-                # ToolResultPart above, since Converse has no way to place a
-                # cachePoint mid-message.
-                inner_cache_control = (
-                    isinstance(msg.content, list)
-                    and any(isinstance(b, TextBlock) and b.cache_control for b in msg.content)
-                )
-                parts.append(TextPart(text=text, cache_control=bool(inner_cache_control)))
-    return parts or None
+        if msg.role != "system":
+            messages.append(InternalMessage(role=msg.role, content=_content_to_parts(msg.content)))
+            continue
+        text = _message_system_text(msg)
+        if not text:
+            continue
+        # A marker on any block within this system message means "cache the prefix
+        # through this message" -- same promotion rule used for ToolResultPart above.
+        cache_control = isinstance(msg.content, list) and any(
+            isinstance(b, TextBlock) and b.cache_control for b in msg.content
+        )
+        if messages and messages[-1].role == "user":
+            # The tag tells the model this text is not something the user typed.
+            messages[-1].content.append(
+                TextPart(text=f"<system-reminder>\n{text}\n</system-reminder>", cache_control=cache_control)
+            )
+        else:
+            system.append(TextPart(text=text, cache_control=cache_control))
+    return system or None, messages
 
 
 def _tool_choice_to_internal(tool_choice: Any) -> ToolChoice | None:
@@ -360,13 +381,7 @@ def request_to_internal(request: MessagesRequest, llm_model: Any) -> InternalReq
             "Ignoring unsupported top-level request params: %s", ", ".join(sorted(request.model_extra))
         )
 
-    system = _flatten_system(request)
-
-    messages = [
-        InternalMessage(role=msg.role, content=_content_to_parts(msg.content))
-        for msg in request.messages
-        if msg.role != "system"
-    ]
+    system, messages = _system_and_messages(request)
 
     return InternalRequest(
         provider_model_id=llm_model.provider_model_id,

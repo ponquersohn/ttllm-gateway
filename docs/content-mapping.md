@@ -113,7 +113,8 @@ tools" below.
 | `ToolResultBlock` (`content: str \| list[TextBlock \| ImageBlock \| DocumentBlock \| SearchResultBlock]`) | `ToolResultPart` (`content` always normalized to a list of the matching parts) |
 | `ThinkingBlock` | `ThinkingPart` |
 | `RedactedThinkingBlock` | `RedactedThinkingPart` |
-| Top-level `system` + mid-conversation `role="system"` messages | Flattened into `InternalRequest.system: list[TextPart]` — one part per top-level system block (preserving its own `cache_control`), then one part per inline system message, in conversation order. Unlike a bare string, this keeps each block's cache boundary intact instead of merging everything (cached prefix and any uncached trailing content) into one span. |
+| Top-level `system` | `InternalRequest.system: list[TextPart]` — one part per system block, preserving its own `cache_control`. Unlike a bare string, this keeps each block's cache boundary intact instead of merging everything (cached prefix and any uncached trailing content) into one span. |
+| Mid-conversation `role="system"` message | A `TextPart` appended to the user message it follows, after that message's own content, keeping its `cache_control` and wrapped in `<system-reminder>` tags so the model can tell it from what the user typed. It stays at its position in the conversation, so `system` and the earlier messages (the cached prefix) do not change. One that does not directly follow a user message (first in `messages`, or after an assistant turn) is appended to `InternalRequest.system` instead, which moves it ahead of the conversation. |
 | `cache_control: dict \| None` | `cache_control: bool` |
 | `ToolChoiceAuto/Any/Tool/None` | `ToolChoice(mode=..., tool_name=...)` |
 | `ServerToolUseBlock` / `mcp_tool_use` | `ServerToolCallPart` (`call_type` = wire type) |
