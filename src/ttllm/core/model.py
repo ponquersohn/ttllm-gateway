@@ -23,6 +23,12 @@ from typing import Annotated, Any, Literal
 from pydantic import BaseModel, Discriminator, Tag
 
 
+# --- Effort ---
+
+
+Effort = Literal["low", "medium", "high", "xhigh", "max"]
+
+
 # --- Content parts ---
 
 
@@ -170,10 +176,16 @@ Part = Annotated[
 
 
 class InternalMessage(BaseModel):
-    # Anthropic's mid-conversation "system" role (and its top-level `system` field) is
-    # flattened away entirely by the input adapter -- it never reaches this type.
-    role: Literal["user", "assistant"]
+    # ``system`` is a mid-conversation system message (Anthropic's inline ``role="system"``),
+    # kept at its position in the conversation; its content is ``TextPart``s only. Moving
+    # it anywhere else is a provider decision -- a provider whose backend has no inline
+    # system role calls ``lift_system_messages`` (see ``docs/content-mapping.md``).
+    role: Literal["user", "assistant", "system"]
     content: list[Part]
+    # System messages only: a per-message effort change, applying from this point in the
+    # conversation (Anthropic's ``output_config.effort`` on a ``role="system"`` message).
+    # Such a message may have empty ``content``.
+    effort: Effort | None = None
 
 
 class ToolSpec(BaseModel):
@@ -219,12 +231,45 @@ class InternalRequest(BaseModel):
     server_tools: list[ServerToolSpec] = []
     tool_choice: ToolChoice | None = None
     thinking: ThinkingConfig | None = None
+    # How much effort (thinking depth, overall token spend) the model should spend --
+    # Anthropic's ``output_config.effort``. ``None`` = the model's default.
+    effort: Effort | None = None
     # Server-side safety checks the caller asks the model backend to run alongside this
     # request (Anthropic's ``safeguards``, e.g. Claude Code auto mode's
     # ``dangerous_tool_use`` classifier). Opaque passthrough -- each entry's shape is the
     # backend's own contract, like ``ServerToolSpec.config``. Whether a provider can
     # forward them is a provider decision; see ``docs/content-mapping.md``.
     safeguards: list[dict[str, Any]] = []
+
+
+def lift_system_messages(request: InternalRequest) -> tuple[list[TextPart] | None, list[InternalMessage]]:
+    """Emulation for backends without an inline system role.
+
+    Returns ``request.system`` followed by every mid-conversation system message's parts
+    (in conversation order, each keeping its own ``cache_control``), and the messages with
+    the system messages removed.
+
+    The cost of emulating: the system prompt is part of the cached prefix, so on such a
+    backend every new system message invalidates the cached conversation history.
+    """
+    system: list[TextPart] = list(request.system or [])
+    messages: list[InternalMessage] = []
+    for msg in request.messages:
+        if msg.role == "system":
+            system.extend(p for p in msg.content if isinstance(p, TextPart))
+        else:
+            messages.append(msg)
+    return system or None, messages
+
+
+def effective_effort(request: InternalRequest) -> Effort | None:
+    """The effort level that applies to the reply to ``request``: the last per-message
+    change in the conversation, else the request-level value. Emulation for backends
+    that only take a request-level effort."""
+    for msg in reversed(request.messages):
+        if msg.role == "system" and msg.effort is not None:
+            return msg.effort
+    return request.effort
 
 
 # --- Result (non-streaming) ---

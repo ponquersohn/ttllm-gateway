@@ -35,7 +35,7 @@ def _make_model(**overrides):
     model.provider = "bedrock"
     model.provider_model_id = "anthropic.claude-sonnet-4-20250514-v1:0"
     model.name = "claude-sonnet"
-    model.config_json = {"region": "us-east-1"}
+    model.config_json = {"region": "us-east-1", "api": "converse"}
     for k, v in overrides.items():
         setattr(model, k, v)
     return model
@@ -503,7 +503,7 @@ class TestInvokeConverse:
 
 class TestGetBoto3Client:
     def test_endpoint_url_passed_to_client(self):
-        from ttllm.core.providers.bedrock import converse as bedrock
+        from ttllm.core.providers.bedrock import client as bedrock
 
         bedrock._CLIENT_CACHE.clear()
         model = _make_model(config_json={
@@ -513,7 +513,7 @@ class TestGetBoto3Client:
             "aws_secret_access_key": "test",
         })
 
-        with patch("ttllm.core.providers.bedrock.converse.boto3.Session") as mock_session:
+        with patch("ttllm.core.providers.bedrock.client.boto3.Session") as mock_session:
             bedrock.get_boto3_client(model)
 
         mock_session.return_value.client.assert_called_once()
@@ -522,24 +522,24 @@ class TestGetBoto3Client:
         assert kwargs["endpoint_url"] == "http://fake-bedrock:9099"
 
     def test_no_endpoint_url_omits_kwarg(self):
-        from ttllm.core.providers.bedrock import converse as bedrock
+        from ttllm.core.providers.bedrock import client as bedrock
 
         bedrock._CLIENT_CACHE.clear()
         model = _make_model(config_json={"region": "us-east-1"})
 
-        with patch("ttllm.core.providers.bedrock.converse.boto3.Session") as mock_session:
+        with patch("ttllm.core.providers.bedrock.client.boto3.Session") as mock_session:
             bedrock.get_boto3_client(model)
 
         _, kwargs = mock_session.return_value.client.call_args
         assert "endpoint_url" not in kwargs
 
     def test_default_timeouts_applied(self):
-        from ttllm.core.providers.bedrock import converse as bedrock
+        from ttllm.core.providers.bedrock import client as bedrock
 
         bedrock._CLIENT_CACHE.clear()
         model = _make_model(config_json={"region": "us-east-1"})
 
-        with patch("ttllm.core.providers.bedrock.converse.boto3.Session") as mock_session:
+        with patch("ttllm.core.providers.bedrock.client.boto3.Session") as mock_session:
             bedrock.get_boto3_client(model)
 
         _, kwargs = mock_session.return_value.client.call_args
@@ -549,7 +549,7 @@ class TestGetBoto3Client:
         assert boto_config.retries == {"mode": "standard", "max_attempts": bedrock._DEFAULT_MAX_ATTEMPTS}
 
     def test_config_json_timeout_overrides(self):
-        from ttllm.core.providers.bedrock import converse as bedrock
+        from ttllm.core.providers.bedrock import client as bedrock
 
         bedrock._CLIENT_CACHE.clear()
         model = _make_model(config_json={
@@ -559,7 +559,7 @@ class TestGetBoto3Client:
             "retry_max_attempts": 1,
         })
 
-        with patch("ttllm.core.providers.bedrock.converse.boto3.Session") as mock_session:
+        with patch("ttllm.core.providers.bedrock.client.boto3.Session") as mock_session:
             bedrock.get_boto3_client(model)
 
         _, kwargs = mock_session.return_value.client.call_args
@@ -569,14 +569,14 @@ class TestGetBoto3Client:
         assert boto_config.retries == {"mode": "standard", "max_attempts": 1}
 
     def test_distinct_timeouts_get_distinct_cached_clients(self):
-        from ttllm.core.providers.bedrock import converse as bedrock
+        from ttllm.core.providers.bedrock import client as bedrock
 
         bedrock._CLIENT_CACHE.clear()
         base = {"region": "us-east-1"}
         model_default = _make_model(config_json=base)
         model_tuned = _make_model(config_json={**base, "read_timeout": 600})
 
-        with patch("ttllm.core.providers.bedrock.converse.boto3.Session") as mock_session:
+        with patch("ttllm.core.providers.bedrock.client.boto3.Session") as mock_session:
             # A fresh mock per client() call, so identity reflects cache behavior.
             mock_session.return_value.client.side_effect = lambda *a, **k: MagicMock()
             client_a = bedrock.get_boto3_client(model_default)
@@ -1052,6 +1052,66 @@ _SAFEGUARDS = [{"type": "dangerous_tool_use", "classifier_context": {"v": 1, "pe
 
 def _safeguard_results(tool_uses):
     return [{"type": "dangerous_tool_use", "status": {"type": "available", "tool_uses": tool_uses}}]
+
+
+class TestMidConversationSystemOnConverse:
+    """Converse has no inline system role: the message is lifted into ``system`` after the
+    top-level blocks, each keeping its cache point -- the same request as before the
+    internal model kept system messages in place."""
+
+    def test_lifted_after_top_level_system(self):
+        from ttllm.core.model import InternalMessage, InternalRequest, TextPart
+
+        request = InternalRequest(
+            provider_model_id="anthropic.claude-sonnet-4-20250514-v1:0",
+            max_tokens=16,
+            system=[TextPart(text="Base prompt.", cache_control=True)],
+            messages=[
+                InternalMessage(role="user", content=[TextPart(text="Hi")]),
+                InternalMessage(role="system", content=[TextPart(text="Be terse.", cache_control=True)]),
+                InternalMessage(role="user", content=[TextPart(text="Go")]),
+            ],
+        )
+        params = build_converse_request(request, _make_model())
+        assert params["system"] == [
+            {"text": "Base prompt."}, {"cachePoint": {"type": "default"}},
+            {"text": "Be terse."}, {"cachePoint": {"type": "default"}},
+        ]
+        assert [m["role"] for m in params["messages"]] == ["user", "user"]
+
+
+class TestEffortOnConverse:
+    """Converse takes effort only at request level, as an Anthropic body field in
+    ``additionalModelRequestFields``; the last per-message change wins."""
+
+    def test_request_effort(self):
+        from ttllm.core.model import InternalMessage, InternalRequest, TextPart
+
+        request = InternalRequest(
+            provider_model_id="anthropic.claude-sonnet-4-20250514-v1:0", max_tokens=16, effort="high",
+            messages=[InternalMessage(role="user", content=[TextPart(text="Hi")])],
+        )
+        params = build_converse_request(request, _make_model())
+        assert params["additionalModelRequestFields"]["output_config"] == {"effort": "high"}
+
+    def test_per_message_effort_becomes_request_level(self):
+        from ttllm.core.model import InternalMessage, InternalRequest, TextPart
+
+        request = InternalRequest(
+            provider_model_id="anthropic.claude-sonnet-4-20250514-v1:0", max_tokens=16, effort="high",
+            messages=[
+                InternalMessage(role="user", content=[TextPart(text="Hi")]),
+                InternalMessage(role="system", content=[], effort="low"),
+            ],
+        )
+        params = build_converse_request(request, _make_model())
+        assert params["additionalModelRequestFields"]["output_config"] == {"effort": "low"}
+        assert "system" not in params
+        assert [m["role"] for m in params["messages"]] == ["user"]
+
+    def test_no_effort_no_output_config(self):
+        params = build_converse_request(_make_request(), _make_model())
+        assert "output_config" not in params.get("additionalModelRequestFields", {})
 
 
 class TestSafeguards:

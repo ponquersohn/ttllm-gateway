@@ -9,7 +9,17 @@ import pytest
 
 from ttllm.core.adapters.anthropic import _part_to_block, request_to_internal, result_to_response
 from ttllm.core.errors import UnsupportedContentError
-from ttllm.core.model import Citation, InternalResult, InternalUsage, TextPart, ThinkingPart, ToolCallPart
+from ttllm.core.model import (
+    Citation,
+    InternalMessage,
+    InternalResult,
+    InternalUsage,
+    TextPart,
+    ThinkingPart,
+    ToolCallPart,
+    effective_effort,
+    lift_system_messages,
+)
 from ttllm.schemas.anthropic import (
     DocumentBlock,
     DocumentSource,
@@ -153,50 +163,41 @@ class TestRequestToInternal:
             TextPart(text="dynamic per-request tail", cache_control=False),
         ]
 
-    def test_mid_conversation_system_lifted(self):
+    def test_mid_conversation_system_stays_in_place(self):
+        """Lifting it into ``system`` would change the cached prefix; it is a provider's
+        decision whether to emulate it that way."""
         request = _make_request(
+            system="Base prompt.",
             messages=[
                 Message(role="user", content="Hello"),
                 Message(role="system", content="Terse mode enabled."),
                 Message(role="user", content="Continue"),
-            ]
-        )
-        internal = request_to_internal(request, _make_model())
-        assert internal.system == [TextPart(text="Terse mode enabled.")]
-        assert [m.role for m in internal.messages] == ["user", "user"]
-
-    def test_mid_conversation_system_appended_after_top_level(self):
-        request = _make_request(
-            system="Base prompt.",
-            messages=[
-                Message(role="user", content="Hi"),
-                Message(role="system", content="Switch to JSON output."),
             ],
         )
         internal = request_to_internal(request, _make_model())
-        assert internal.system == [
-            TextPart(text="Base prompt."),
-            TextPart(text="Switch to JSON output."),
-        ]
+        assert internal.system == [TextPart(text="Base prompt.")]
+        assert [m.role for m in internal.messages] == ["user", "system", "user"]
+        assert internal.messages[1].content == [TextPart(text="Terse mode enabled.")]
 
-    def test_mid_conversation_system_stays_uncached_after_cached_top_level(self):
-        """A cached top-level system prompt followed by a later mid-conversation
-        system message (typically per-turn dynamic content) must not be folded into
-        the same cached span as the top-level block."""
+    def test_mid_conversation_system_keeps_its_cache_marker(self):
+        """Claude Code puts the cache breakpoint on the trailing system message."""
         request = _make_request(
             system=[TextBlock(text="Base prompt.", cache_control={"type": "ephemeral"})],
             messages=[
                 Message(role="user", content="Hi"),
-                Message(role="system", content="Switch to JSON output."),
+                Message(
+                    role="system",
+                    content=[TextBlock(text="Switch to JSON output.", cache_control={"type": "ephemeral"})],
+                ),
             ],
         )
         internal = request_to_internal(request, _make_model())
-        assert internal.system == [
-            TextPart(text="Base prompt.", cache_control=True),
-            TextPart(text="Switch to JSON output.", cache_control=False),
-        ]
+        assert internal.system == [TextPart(text="Base prompt.", cache_control=True)]
+        assert internal.messages[1] == InternalMessage(
+            role="system", content=[TextPart(text="Switch to JSON output.", cache_control=True)]
+        )
 
-    def test_system_message_block_content_flattened(self):
+    def test_system_message_block_content_joined_into_one_part(self):
         request = _make_request(
             messages=[
                 Message(role="user", content="Hi"),
@@ -204,7 +205,22 @@ class TestRequestToInternal:
             ]
         )
         internal = request_to_internal(request, _make_model())
-        assert internal.system == [TextPart(text="Line A\nLine B")]
+        assert internal.messages[1].content == [TextPart(text="Line A\nLine B")]
+
+    def test_system_message_without_text_is_skipped(self):
+        """Claude Code sends effort changes as a system message with empty content."""
+        request = MessagesRequest.model_validate({
+            "model": "claude-sonnet",
+            "max_tokens": 1024,
+            "messages": [
+                {"role": "user", "content": "Hi"},
+                {"role": "system", "content": []},
+            ],
+        })
+        internal = request_to_internal(request, _make_model())
+        assert [m.role for m in internal.messages] == ["user"]
+        assert internal.system is None
+
 
     def test_tool_result_str_content_normalized_to_list(self):
         request = _make_request(
@@ -525,3 +541,90 @@ class TestCompatibility:
              "start_page_number": 2, "end_page_number": 3}]}
         part = _first_part([msg])
         assert part.citations[0].kind == "page" and (part.citations[0].start, part.citations[0].end) == (2, 3)
+
+
+class TestEffort:
+    def test_request_level_effort(self):
+        request = MessagesRequest.model_validate({
+            "model": "claude-sonnet", "max_tokens": 64,
+            "messages": [{"role": "user", "content": "Hi"}],
+            "output_config": {"effort": "xhigh"},
+        })
+        assert request_to_internal(request, _make_model()).effort == "xhigh"
+
+    def test_no_effort_by_default(self):
+        assert request_to_internal(_make_request(), _make_model()).effort is None
+
+    def test_invalid_effort_rejected(self):
+        request = MessagesRequest.model_validate({
+            "model": "claude-sonnet", "max_tokens": 64,
+            "messages": [{"role": "user", "content": "Hi"}],
+            "output_config": {"effort": "extreme"},
+        })
+        with pytest.raises(UnsupportedContentError, match="effort"):
+            request_to_internal(request, _make_model())
+
+    def test_other_output_config_keys_not_forwarded(self):
+        request = MessagesRequest.model_validate({
+            "model": "claude-sonnet", "max_tokens": 64,
+            "messages": [{"role": "user", "content": "Hi"}],
+            "output_config": {"effort": "low", "format": {"type": "json_schema", "schema": {}}},
+        })
+        assert request_to_internal(request, _make_model()).effort == "low"
+
+    def test_per_message_effort_kept_in_place(self):
+        """Claude Code's effort change: a system message with empty content. Dropping it
+        would lose the change; lifting it would invalidate the cache."""
+        request = MessagesRequest.model_validate({
+            "model": "claude-sonnet", "max_tokens": 64,
+            "messages": [
+                {"role": "user", "content": "Hi"},
+                {"role": "system", "content": [], "output_config": {"effort": "high"}},
+            ],
+        })
+        internal = request_to_internal(request, _make_model())
+        assert internal.messages[1] == InternalMessage(role="system", content=[], effort="high")
+
+    def test_effective_effort_is_the_last_change(self):
+        request = MessagesRequest.model_validate({
+            "model": "claude-sonnet", "max_tokens": 64,
+            "output_config": {"effort": "medium"},
+            "messages": [
+                {"role": "user", "content": "Hi"},
+                {"role": "system", "content": [], "output_config": {"effort": "max"}},
+                {"role": "assistant", "content": "ok"},
+                {"role": "system", "content": [], "output_config": {"effort": "low"}},
+                {"role": "user", "content": "Go"},
+            ],
+        })
+        internal = request_to_internal(request, _make_model())
+        assert effective_effort(internal) == "low"
+        assert effective_effort(internal.model_copy(update={"messages": internal.messages[:1]})) == "medium"
+
+
+class TestLiftSystemMessages:
+    """The emulation used by providers without an inline system role (Converse,
+    OpenAI-compatible): byte-identical to what the adapter used to do itself."""
+
+    def test_appended_after_top_level_in_conversation_order(self):
+        request = _make_request(
+            system=[TextBlock(text="Base prompt.", cache_control={"type": "ephemeral"})],
+            messages=[
+                Message(role="system", content="First."),
+                Message(role="user", content="Hi"),
+                Message(role="system", content="Second."),
+                Message(role="user", content="Go"),
+            ],
+        )
+        system, messages = lift_system_messages(request_to_internal(request, _make_model()))
+        assert system == [
+            TextPart(text="Base prompt.", cache_control=True),
+            TextPart(text="First."),
+            TextPart(text="Second."),
+        ]
+        assert [m.role for m in messages] == ["user", "user"]
+
+    def test_none_when_nothing_to_lift(self):
+        system, messages = lift_system_messages(request_to_internal(_make_request(), _make_model()))
+        assert system is None
+        assert [m.role for m in messages] == ["user"]

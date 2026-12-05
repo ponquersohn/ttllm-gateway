@@ -94,3 +94,31 @@ def encode_converse_stream(text: str, *, input_tokens: int, output_tokens: int,
     frames.append(encode_event("metadata", {"usage": usage}))
 
     return b"".join(frames)
+
+
+def encode_invoke_stream(text: str, *, usage: dict, chunk_size: int = 4) -> bytes:
+    """Build an InvokeModelWithResponseStream body for a single text block.
+
+    Every event is a ``chunk`` whose ``bytes`` (base64 in the JSON payload, as boto3
+    expects for a blob) is one Anthropic streaming event.
+    """
+    import base64
+
+    def chunk(event: dict) -> bytes:
+        return encode_event("chunk", {"bytes": base64.b64encode(json.dumps(event).encode()).decode()})
+
+    start_usage = {**usage, "output_tokens": 1}
+    frames = [
+        chunk({"type": "message_start", "message": {
+            "id": "msg_bdrk_fake", "type": "message", "role": "assistant", "content": [],
+            "stop_reason": None, "usage": start_usage}}),
+        chunk({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
+    ]
+    for i in range(0, len(text), chunk_size) or [0]:
+        frames.append(chunk({"type": "content_block_delta", "index": 0,
+                             "delta": {"type": "text_delta", "text": text[i : i + chunk_size]}}))
+    frames.append(chunk({"type": "content_block_stop", "index": 0}))
+    frames.append(chunk({"type": "message_delta", "delta": {"stop_reason": "end_turn", "stop_sequence": None},
+                         "usage": {"output_tokens": usage["output_tokens"]}}))
+    frames.append(chunk({"type": "message_stop"}))
+    return b"".join(frames)

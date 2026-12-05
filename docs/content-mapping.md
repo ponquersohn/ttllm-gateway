@@ -1,7 +1,8 @@
 # Content mapping
 
 TTLLM sits between a client-facing wire format (today: the Anthropic Messages API) and one
-or more provider wire formats (Bedrock Converse, OpenAI-compatible via LangChain). Rather
+or more provider wire formats (Bedrock InvokeModel and Converse, OpenAI-compatible via
+LangChain). Rather
 than translating directly between those two shapes, requests and responses pass through a
 provider-agnostic, API-agnostic internal representation:
 
@@ -12,8 +13,8 @@ Anthropic wire JSON  <-->  core/adapters/anthropic.py  <-->  InternalRequest / I
                                                                           |
                                               +---------------------------+---------------------------+
                                               |                                                         |
-                          core/providers/bedrock/converse.py                    core/providers/langchain/translation.py
-                                (Bedrock Converse wire)                                (LangChain messages -> OpenAI wire)
+                    core/providers/bedrock/{invoke,converse}.py                 core/providers/langchain/translation.py
+          (InvokeModel: Anthropic body | Converse wire; per model)                     (LangChain messages -> OpenAI wire)
 ```
 
 The internal representation lives in `src/ttllm/core/model.py`. Nothing under
@@ -23,7 +24,8 @@ The internal representation lives in `src/ttllm/core/model.py`. Nothing under
 
 Each output provider is its own subpackage under `core/providers/<name>/`: a `provider.py`
 (the `BaseProvider`/`ProviderState` pair) plus whatever wire-format translation code it
-needs (`core/providers/bedrock/converse.py`, `core/providers/langchain/translation.py` +
+needs (`core/providers/bedrock/invoke.py` + `converse.py` + `client.py`,
+`core/providers/langchain/translation.py` +
 `registry.py`). Naming is deliberately explicit about the *mechanism*, not just the target
 platform — `translator.py`'s old top-level name didn't say what it translated, or for which
 provider, once there were two translation modules in the codebase.
@@ -82,9 +84,10 @@ tools" below.
 
 ### Request / result / streaming
 
-- `InternalRequest`: `provider_model_id`, `messages: list[InternalMessage]` (role is only
-  `"user"` or `"assistant"` — a wire format's own system-role quirks are flattened away by
-  its input adapter), `system: list[TextPart] | None` (each part keeps its own
+- `InternalRequest`: `provider_model_id`, `messages: list[InternalMessage]` (role is
+  `"user"`, `"assistant"` or `"system"` — a mid-conversation system message stays at its
+  position, content `TextPart`s only; a provider without an inline system role emulates it
+  with `lift_system_messages`), `system: list[TextPart] | None` (each part keeps its own
   `cache_control`, so a cache breakpoint on one block doesn't silently absorb whatever comes
   after it), generation params,
   `tools: list[ToolSpec]`, `server_tools: list[ServerToolSpec]` (passthrough `type`/`name`/
@@ -113,8 +116,10 @@ tools" below.
 | `ToolResultBlock` (`content: str \| list[TextBlock \| ImageBlock \| DocumentBlock \| SearchResultBlock]`) | `ToolResultPart` (`content` always normalized to a list of the matching parts) |
 | `ThinkingBlock` | `ThinkingPart` |
 | `RedactedThinkingBlock` | `RedactedThinkingPart` |
-| Top-level `system` + mid-conversation `role="system"` messages | Flattened into `InternalRequest.system: list[TextPart]` — one part per top-level system block (preserving its own `cache_control`), then one part per inline system message, in conversation order. Unlike a bare string, this keeps each block's cache boundary intact instead of merging everything (cached prefix and any uncached trailing content) into one span. |
-| `cache_control: dict \| None` | `cache_control: bool` |
+| Top-level `system` | `InternalRequest.system: list[TextPart]` — one part per system block, preserving its own `cache_control`. Unlike a bare string, this keeps each block's cache boundary intact instead of merging everything (cached prefix and any uncached trailing content) into one span. |
+| Mid-conversation `role="system"` message | `InternalMessage(role="system", content=[TextPart])` **at its position in the conversation** — text blocks joined by newlines into one part, a `cache_control` on any block promoted to that part. Its `output_config.effort` (a per-message effort change; Claude Code sends these with empty content) becomes `InternalMessage.effort`, with `content=[]` when there's no text. A system message with neither text nor effort is skipped. Not lifted into `system` here: the system prompt is part of the cached prefix, so lifting every new system message would invalidate the cached conversation history. Each provider decides (see per-provider tables). |
+| `cache_control: dict \| None` | `cache_control: bool` (the TTL is dropped for now, so every breakpoint uses the backend's default 5 minutes) |
+| `output_config: {"effort": ...}` | `InternalRequest.effort` (`low`/`medium`/`high`/`xhigh`/`max`; anything else → 400). Other `output_config` keys (`format`, `task_budget`) are logged and not forwarded. |
 | `ToolChoiceAuto/Any/Tool/None` | `ToolChoice(mode=..., tool_name=...)` |
 | `ServerToolUseBlock` / `mcp_tool_use` | `ServerToolCallPart` (`call_type` = wire type) |
 | `WebSearchToolResultBlock`, and generic `ServerToolResultBlock` for `web_fetch_tool_result`, `code_execution_tool_result`, `bash_code_execution_tool_result`, `text_editor_code_execution_tool_result`, `tool_search_tool_result`, `mcp_tool_result` | `ServerToolResultPart` (`result_type` = wire type) |
@@ -160,15 +165,13 @@ opaque in the internal model: their shape belongs to the backend, not to this ga
 
 | Provider | Handling |
 |---|---|
+| Bedrock (InvokeModel) | **Supported natively.** `safeguards` goes in the body with `anthropic_beta: ["dangerous-tool-use-2026-09-03"]` (added by the gateway, as for Converse). `safeguard_results` come back top-level (non-streaming) or on `message_delta.delta` (streaming), keyed by native tool-use ids — no remapping. |
 | Bedrock (Converse) | **Supported, with an ID-rekeying workaround.** `safeguards` plus `anthropic_beta: ["dangerous-tool-use-2026-09-03"]` go in `additionalModelRequestFields`. The gateway adds the beta itself because it doesn't forward the caller's `anthropic-beta` header, and Bedrock rejects the field without it. Results come back through `additionalModelResponseFieldPaths`: `/safeguard_results` on `converse()`, and `/delta/safeguard_results` on `converse_stream()`, where they arrive on `messageStop`. **Caveat:** Converse rewrites tool-use ids (`tooluse_…`), but the results are keyed by the model's native ids (`toolu_bdrk_…`), which Converse never exposes. `_remap_safeguard_results` rekeys them by position: native entries follow content order, which was verified against InvokeModel. If the counts disagree, `tool_uses` is emptied rather than guessed, so the client checks those calls itself. |
 | OpenAI-compatible (LangChain) | **Silent drop.** OpenAI-style backends have no equivalent. No `safeguard_results` are returned, so Claude Code falls back to client-side classifier requests (billed, as before). This is a billing difference, not lost content. |
 
-**Revisit when:** (a) TTLLM gains an Anthropic-native outbound path (Bedrock InvokeModel or
-the Anthropic API directly). That path should forward `safeguards` / `safeguard_results`
-verbatim, together with the caller's `anthropic-beta` header, and skip the positional
-rekeying entirely. (b) Converse starts preserving native tool-use ids or exposing them.
-(c) The beta name changes: `_SAFEGUARDS_BETA` in `core/providers/bedrock/converse.py`
-is hard-coded.
+**Revisit when:** (a) Converse starts preserving native tool-use ids or exposing them.
+(b) The beta name changes: `SAFEGUARDS_BETA` in `core/providers/bedrock/client.py` is
+hard-coded. (c) The gateway starts forwarding the caller's `anthropic-beta` header.
 
 ## Per-provider mapping
 
@@ -179,7 +182,39 @@ proceeding silently would mislead the model or degrade the answer. Silently drop
 content is never acceptable if there was real information in it — the two silent-drop rows
 below are deliberate exceptions because there is no real content being lost.
 
-### Bedrock (`core/providers/bedrock/converse.py`)
+### Bedrock: which API
+
+A `provider="bedrock"` model goes through one of two Bedrock runtime APIs, chosen by
+`config_json.api` (`core/providers/bedrock/provider.py::resolve_api`):
+
+- `auto` (default): **InvokeModel** when `provider_model_id` contains `anthropic.`
+  (`anthropic.claude-*`, `us.`/`eu.`/`global.` inference profiles, foundation-model and
+  inference-profile ARNs), **Converse** otherwise. An application inference profile ARN
+  doesn't name its model, so it gets Converse unless `api` is set.
+- `invoke` / `converse`: forced. Any other value → **Error** (400).
+
+Both share one boto3 client cache and executor (`client.py`) and one `BedrockState` (same
+cost dimensions; `provider_metadata.api` records which API ran).
+
+### Bedrock InvokeModel (`core/providers/bedrock/invoke.py`)
+
+The body is the Anthropic Messages body (`anthropic_version: bedrock-2023-05-31`), so
+nearly everything passes through as-is.
+
+| Part | Handling |
+|---|---|
+| `TextPart`, `ImagePart`, `DocumentPart` (base64/text/content sources), `SearchResultPart`, `ToolCallPart`, `ToolResultPart`, `ThinkingPart`, `RedactedThinkingPart` | Full native support. Redacted thinking is replayed (unlike Converse). Documents keep their title verbatim. `TextPart.citations` on a replayed assistant turn is passed back, except `web` citations (the gateway never had their `encrypted_index`). |
+| `InternalMessage(role="system")` | **Full native support**: sent in place as `role: "system"` (no beta needed). The cached prefix doesn't change when one arrives. Bedrock accepts them on fewer models than the Anthropic API (e.g. not on ARN-versioned models); an unsupported model returns Bedrock's 400. |
+| Effort | `InternalRequest.effort` → top-level `output_config: {"effort": ...}` (no beta). A per-message change (`InternalMessage(role="system", effort=...)`) is sent in place as `{"role": "system", "content": [...], "output_config": {"effort": ...}}`, with `anthropic_beta: ["mid-conversation-output-config-2026-07-01"]` added by the gateway (it doesn't forward the caller's `anthropic-beta` header). Bedrock supports the per-message form on a subset of models only. |
+| `cache_control` | `{"type": "ephemeral"}` on the block itself (system, tools, any content block except thinking). TTL is not carried by the internal model yet, so it's always the 5-minute default. |
+| `ToolChoice` | Native, including `none`. |
+| `ServerToolCallPart`, `ServerToolResultPart`, non-empty `server_tools` | **Error** (`ServerToolError`, HTTP 501), as on Converse. |
+
+Response `stop_reason`: `pause_turn` → `end_turn`, `model_context_window_exceeded` →
+`max_tokens`, anything unknown → `end_turn`. Streaming: each `chunk.bytes` is one Anthropic
+event, mapped one to one onto `InternalChunk`s; an in-stream `error` event → `ERROR` chunk.
+
+### Bedrock Converse (`core/providers/bedrock/converse.py`)
 
 | Part | Handling |
 |---|---|
@@ -188,7 +223,9 @@ below are deliberate exceptions because there is no real content being lost.
 | `ImagePart` details | `image/jpg` is normalized to `jpeg`; formats other than png/jpeg/gif/webp → **Error** (400). |
 | `ToolSpec` | `input_schema` passed through verbatim (an empty `required` array is dropped; `type: object` defaulted if missing). An empty `description` is omitted (Converse requires min length 1). |
 | Response citations | Non-streaming `citationsContent` blocks → `TextPart(citations=...)`; streaming `contentBlockDelta.delta.citation` → `CITATION_DELTA` (accumulated onto the assembled `TextPart`). Converse `documentChar`/`documentPage`/`documentChunk`/`searchResultLocation`/`web` → `Citation.kind` `char`/`page`/`chunk`/`search_result`/`web`. |
-| `RedactedThinkingPart` | **Silent drop.** Bedrock has no equivalent, and there's nothing to emulate — the payload is opaque even to Anthropic. This is the one deliberate exception to "always emulate or error." |
+| `RedactedThinkingPart` | **Silent drop.** Converse has no equivalent, and there's nothing to emulate — the payload is opaque even to Anthropic. This is the one deliberate exception to "always emulate or error." |
+| `InternalMessage(role="system")` | **Emulate.** Converse has no system role inside `messages`, so it's appended to the top-level `system` after the top-level blocks, in conversation order, each keeping its cache point (`lift_system_messages`). Cost: the system prompt is part of the cached prefix, so each new system message makes Bedrock re-write the cached history. Claude models avoid this via InvokeModel. |
+| Effort | **Emulate.** Converse has no effort field; `output_config: {"effort": ...}` is passed to the model in `additionalModelRequestFields`. A per-message change can't be expressed, so the one that applies to this reply (the last in the conversation, else the request-level value — `effective_effort`) is sent at request level. Unverified against real Bedrock Converse. |
 | `ServerToolCallPart`, `ServerToolResultPart`, non-empty `server_tools` | **Error** (`ServerToolError`, mapped to HTTP 501 `not_implemented_error`). Bedrock Converse has no mechanism to proxy server-side tools. |
 
 Bedrock's `stopReason` values `guardrail_intervened` and `content_filtered` (a target-model
@@ -205,7 +242,9 @@ provider applies the same mapping for `finish_reason == "content_filter"`.
 | `ImagePart` (top-level user-turn content) | Full native support (multimodal `image_url` content part). |
 | `ImagePart` inside a `ToolResultPart` | **Emulate.** Passed through as a multimodal content part in the `ToolMessage`, the same mechanism used for a normal image. Previously this crashed (`AttributeError` — the old code assumed every tool-result item had a `.text` attribute); now it just works. |
 | `ThinkingPart` | **Emulate.** Folded into a normal text part — no native "thinking" concept on this provider, but the reasoning content itself is preserved rather than silently dropped. |
-| `RedactedThinkingPart` | **Silent drop.** Same reasoning as Bedrock — the payload is opaque, there's no content actually being lost. |
+| `RedactedThinkingPart` | **Silent drop.** Same reasoning as Bedrock Converse — the payload is opaque, there's no content actually being lost. |
+| `InternalMessage(role="system")` | **Emulate.** Joined into the leading `SystemMessage` after the top-level system text (`lift_system_messages`): many OpenAI-compatible backends reject a system message after the first turn. A per-message effort change carries no text, so it adds nothing. |
+| Effort (`InternalRequest.effort`, per-message effort) | **Silent drop.** OpenAI-compatible backends have no common equivalent (`reasoning_effort` exists on some, and is rejected by others). It's a generation hint, not content, so nothing the model should have read is lost. |
 | `DocumentPart` with a `text`/`content` source, or a base64 `text/*` media type | **Emulate.** Rendered as a text part: `[Document: {title}]`, then `context`, then the text. Applies top-level, in a `ToolResultPart` and on assistant turns. Citations are not available on this provider. |
 | `DocumentPart` with a binary base64 source (PDF, DOCX, ...) | **Error** (`UnsupportedContentError`, mapped to HTTP 400 `invalid_request_error`), top-level or inside a `ToolResultPart`. No native document/PDF input on OpenAI-style chat APIs, and dropping it silently would mean the model answers as if it had read an attachment it never saw — the "impacts inference quality" case that error, not emulation, exists for. |
 | `SearchResultPart` | **Emulate.** Rendered as text `[Search result: {title} ({source})]` followed by its content, top-level or inside a `ToolResultPart`. |

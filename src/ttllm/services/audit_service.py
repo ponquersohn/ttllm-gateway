@@ -6,11 +6,12 @@ import uuid
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ttllm.config import settings
 from ttllm.models.audit import AuditLog, AuditLogBody
+from ttllm.models.user import User
 
 
 async def log_request(
@@ -91,10 +92,27 @@ async def get_audit_logs(
     offset: int = 0,
     limit: int = 50,
     request_id: uuid.UUID | None = None,
+    user_email: str | None = None,
 ) -> tuple[list[AuditLog], int]:
-    """Query audit logs with optional filters."""
+    """Query audit logs with optional filters.
+
+    ``user_email`` matches case-insensitively. A live user with that email is filtered by
+    id (indexed); otherwise, e.g. for a deleted user, by the email snapshot on each row.
+    """
     query = select(AuditLog)
-    count_query = select(AuditLog.id)
+    count_query = select(func.count()).select_from(AuditLog)
+
+    if user_email:
+        email = user_email.strip().lower()
+        live_id = (
+            await db.execute(select(User.id).where(func.lower(User.email) == email))
+        ).scalar_one_or_none()
+        if live_id is not None:
+            query = query.where(AuditLog.user_id == live_id)
+            count_query = count_query.where(AuditLog.user_id == live_id)
+        else:
+            query = query.where(func.lower(AuditLog.user_email) == email)
+            count_query = count_query.where(func.lower(AuditLog.user_email) == email)
 
     if request_id:
         query = query.where(AuditLog.request_id == request_id)
@@ -113,8 +131,7 @@ async def get_audit_logs(
         query = query.where(AuditLog.created_at <= until)
         count_query = count_query.where(AuditLog.created_at <= until)
 
-    count_result = await db.execute(count_query)
-    total = len(count_result.all())
+    total = (await db.execute(count_query)).scalar_one()
 
     query = query.offset(offset).limit(limit).order_by(AuditLog.created_at.desc())
     result = await db.execute(query)

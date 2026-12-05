@@ -77,7 +77,7 @@ def print_json(data) -> None:
     soft_wrap avoids Rich inserting line breaks into long string values (e.g.
     JWT tokens), which would otherwise corrupt the JSON when piped to a parser.
     """
-    console.print(json.dumps(data, indent=2, default=str), highlight=False, soft_wrap=True)
+    console.print(json.dumps(data, indent=2, default=str), highlight=False, soft_wrap=True, markup=False)
 
 
 def get_client() -> TTLLMClient:

@@ -54,6 +54,21 @@ class TestToLangchainMessages:
         assert isinstance(msgs[0], SystemMessage)
         assert msgs[0].content == "Be helpful."
 
+    def test_mid_conversation_system_joined_into_leading_system_message(self):
+        """Emulated as before: many OpenAI-compatible backends reject a later system message."""
+        request = _make_request(
+            system=[TextPart(text="Be helpful.")],
+            messages=[
+                InternalMessage(role="user", content=[TextPart(text="Hi")]),
+                InternalMessage(role="system", content=[TextPart(text="Be terse.")]),
+                InternalMessage(role="user", content=[TextPart(text="Go")]),
+            ],
+        )
+        msgs = to_langchain_messages(request)
+        assert isinstance(msgs[0], SystemMessage)
+        assert msgs[0].content == "Be helpful.\nBe terse."
+        assert [type(m) for m in msgs[1:]] == [HumanMessage, HumanMessage]
+
     def test_multi_turn_conversation(self):
         request = _make_request(
             messages=[

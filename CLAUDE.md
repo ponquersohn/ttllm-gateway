@@ -6,7 +6,7 @@
 - **Check `.localconfig`**: a git-ignored, local-only file at the repo root holding operational knowledge about live sandbox deployments used for testing/analysis against this repo (URLs, admin/login notes, AWS/Bedrock config conventions actually used there, current model catalog, pricing lookup gotchas). Read it before investigating a live sandbox from scratch, and append newly-learned operational details to it as they're discovered so future sessions don't have to re-derive them.
 
 ## Project Overview
-LLM gateway exposing an Anthropic-compatible API (`POST /v1/messages`), routing requests through a provider-agnostic internal representation to any supported provider (Bedrock via direct boto3, OpenAI-compatible via LangChain). Tracks tokens, costs, and maintains audit trails. Supports user management with per-user model access control.
+LLM gateway exposing an Anthropic-compatible API (`POST /v1/messages`), routing requests through a provider-agnostic internal representation to any supported provider (Bedrock via direct boto3 — InvokeModel for Claude, Converse otherwise — OpenAI-compatible via LangChain). Tracks tokens, costs, and maintains audit trails. Supports user management with per-user model access control.
 
 ## Tech Stack
 - **Language**: Python 3.12+
@@ -45,7 +45,8 @@ ttllm quotas overrides issue|list|revoke   # single-use codes that bypass all qu
 ttllm secrets list|show|create|update|delete
 ttllm usage summary|costs [--user] [--email] [--model] [--since] [--until]
 ttllm usage by-user [--limit] [--since] [--until]
-ttllm audit-logs [--user] [--model] [--request-id] [--limit]
+ttllm audit-logs [--user] [--email] [--model] [--request-id] [--limit] [--preview]
+ttllm audit-logs show <request-id> [--all] [--last N] [--full] [--raw]   # prompt + response transcript
 ttllm run claude [claude args...]       # Claude Code via the gateway, temp token revoked on exit
 ```
 
@@ -97,7 +98,7 @@ src/ttllm/
 │   ├── errors.py        # UnsupportedContentError, ServerToolError
 │   ├── adapters/        # Input-API wire format <-> internal representation (anthropic.py, anthropic_stream.py)
 │   └── providers/       # base.py (ProviderState/BaseProvider ABCs) + one subpackage per provider:
-│       ├── bedrock/      # provider.py (BedrockProvider/BedrockState), converse.py (Bedrock Converse wire translation)
+│       ├── bedrock/      # provider.py (BedrockProvider/BedrockState, per-model API choice via config_json.api), invoke.py (InvokeModel: native Anthropic body, Claude models), converse.py (Converse wire translation), client.py (shared boto3 client cache/executor)
 │       └── langchain/    # provider.py (LangChainProvider/LangChainState), translation.py (LangChain message translation), registry.py (ChatOpenAI factory cache)
 ├── services/          # DB operations (user, auth, device_auth, group, model, audit, usage, rules, quota, quota_override)
 ├── api/               # FastAPI (app.py, deps.py, auth.py, messages.py, admin.py)

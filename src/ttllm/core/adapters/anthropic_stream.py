@@ -21,7 +21,8 @@ import json
 import uuid
 from typing import Any, AsyncIterator
 
-from ttllm.core.adapters.anthropic import _part_to_block, citation_to_wire
+from ttllm.core.adapters.anthropic import _part_to_block
+from ttllm.core.anthropic_citations import citation_to_wire
 from ttllm.core.model import ChunkKind, InternalChunk
 from ttllm.schemas.anthropic import MessagesResponse, Usage
 
