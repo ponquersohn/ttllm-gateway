@@ -1,7 +1,8 @@
 """Anthropic wire format <-> internal representation.
 
-The only place that knows Anthropic-specific quirks: mid-conversation ``role="system"``
-messages, ``cache_control`` markers, and the exact ``tool_choice``/content-block shapes.
+The only place that knows Anthropic-specific wire quirks: ``cache_control`` markers, the
+exact ``tool_choice``/content-block shapes, and how a mid-conversation ``role="system"``
+message is spelled (it becomes an ``InternalMessage(role="system")`` in place).
 Everything downstream (``core/gateway.py``, both providers) only ever sees
 ``ttllm.core.model`` types.
 """
@@ -12,9 +13,9 @@ import logging
 import uuid
 from typing import Any
 
+from ttllm.core.anthropic_citations import citation_from_wire, citation_to_wire
 from ttllm.core.errors import UnsupportedContentError
 from ttllm.core.model import (
-    Citation,
     DocumentPart,
     ImagePart,
     InternalMessage,
@@ -67,59 +68,23 @@ from ttllm.schemas.anthropic import (
 logger = logging.getLogger(__name__)
 
 
-# --- Citations (wire <-> internal) ---
+# --- Effort ---
 
-_WIRE_CITATION_KIND = {
-    "char_location": "char",
-    "page_location": "page",
-    "content_block_location": "chunk",
-    "search_result_location": "search_result",
-    "web_search_result_location": "web",
-}
-_INDEX_FIELDS = {
-    "char": ("start_char_index", "end_char_index"),
-    "page": ("start_page_number", "end_page_number"),
-    "chunk": ("start_block_index", "end_block_index"),
-    "search_result": ("start_block_index", "end_block_index"),
-}
+_EFFORTS = ("low", "medium", "high", "xhigh", "max")
 
 
-def _citation_from_wire(c: dict[str, Any]) -> Citation | None:
-    kind = _WIRE_CITATION_KIND.get(c.get("type", ""))
-    if kind is None:
+def _effort(output_config: dict[str, Any] | None, where: str) -> str | None:
+    if not output_config:
         return None
-    start_key, end_key = _INDEX_FIELDS.get(kind, ("", ""))
-    return Citation(
-        kind=kind,
-        cited_text=c.get("cited_text", ""),
-        document_index=c.get("document_index"),
-        document_title=c.get("document_title"),
-        search_result_index=c.get("search_result_index"),
-        start=c.get(start_key),
-        end=c.get(end_key),
-        source=c.get("source"),
-        title=c.get("title"),
-        url=c.get("url"),
-    )
-
-
-def citation_to_wire(c: Citation) -> dict[str, Any]:
-    """Internal ``Citation`` -> Anthropic citation-location dict (shared with the SSE encoder)."""
-    if c.kind == "web":
-        return {"type": "web_search_result_location", "cited_text": c.cited_text,
-                "url": c.url or "", "title": c.title, "encrypted_index": ""}
-    start_key, end_key = _INDEX_FIELDS[c.kind]
-    out: dict[str, Any] = {"cited_text": c.cited_text}
-    if c.kind == "search_result":
-        out.update(type="search_result_location", search_result_index=c.search_result_index or 0,
-                   source=c.source or "", title=c.title)
-    else:
-        out.update(type={"char": "char_location", "page": "page_location",
-                         "chunk": "content_block_location"}[c.kind],
-                   document_index=c.document_index or 0, document_title=c.document_title)
-    out[start_key] = c.start or 0
-    out[end_key] = c.end or 0
-    return out
+    ignored = sorted(k for k in output_config if k != "effort")
+    if ignored:
+        logger.warning("Ignoring unsupported %s.output_config keys: %s", where, ", ".join(ignored))
+    effort = output_config.get("effort")
+    if effort is not None and effort not in _EFFORTS:
+        raise UnsupportedContentError(
+            f"{where}.output_config.effort must be one of {', '.join(_EFFORTS)}; got {effort!r}."
+        )
+    return effort
 
 
 # --- Content blocks -> parts ---
@@ -140,7 +105,7 @@ def _unsupported_source(kind: str, source_type: str) -> UnsupportedContentError:
 def _text_to_part(b: TextBlock) -> TextPart:
     citations = None
     if b.citations:
-        citations = [c for c in (_citation_from_wire(d) for d in b.citations) if c is not None] or None
+        citations = [c for c in (citation_from_wire(d) for d in b.citations) if c is not None] or None
     return TextPart(text=b.text, citations=citations, cache_control=bool(b.cache_control))
 
 
@@ -260,34 +225,52 @@ def _message_system_text(msg: Message) -> str:
     return "\n".join(b.text for b in msg.content if isinstance(b, TextBlock))
 
 
-def _flatten_system(request: MessagesRequest) -> list[TextPart] | None:
-    """Returns the system content as an ordered list of parts: top-level ``system``
-    blocks first, then each inline ``role="system"`` message's text, in conversation
-    order -- matching today's Bedrock ordering. Each part keeps its own
-    ``cache_control``, so a cache breakpoint on one block never silently swallows
-    whatever comes after it (a trailing uncached top-level block, or a later
-    mid-conversation system message) into the same cached span."""
-    parts: list[TextPart] = []
-    if request.system:
-        if isinstance(request.system, str):
-            parts.append(TextPart(text=request.system))
-        else:
-            for block in request.system:
-                parts.append(TextPart(text=block.text, cache_control=bool(block.cache_control)))
+def _top_level_system(request: MessagesRequest) -> list[TextPart] | None:
+    """The top-level ``system`` field as an ordered list of parts. Each part keeps its own
+    ``cache_control``, so a cache breakpoint on one block never silently swallows a
+    trailing uncached block into the same cached span."""
+    if not request.system:
+        return None
+    if isinstance(request.system, str):
+        return [TextPart(text=request.system)]
+    return [TextPart(text=b.text, cache_control=bool(b.cache_control)) for b in request.system] or None
+
+
+def _system_message_to_internal(msg: Message) -> InternalMessage | None:
+    """A mid-conversation ``role="system"`` message, kept at its position in the
+    conversation, with its per-message effort change if it carries one (Claude Code sends
+    effort changes as a system message with empty content). ``None`` when it carries
+    neither text nor effort, so it adds nothing.
+
+    It stays in place rather than being lifted into ``system``: the system prompt is part
+    of the cached prefix, so moving every new system message there would invalidate the
+    cached conversation history. A provider without an inline system role decides how to
+    emulate it (``ttllm.core.model.lift_system_messages``)."""
+    text = _message_system_text(msg)
+    effort = _effort(msg.output_config, "messages[].system")
+    if not text and effort is None:
+        return None
+    content: list[Part] = []
+    if text:
+        # A marker on any block within this system message means "cache the prefix
+        # through this message" -- the blocks are joined into one part, so promote it.
+        cache_control = isinstance(msg.content, list) and any(
+            isinstance(b, TextBlock) and b.cache_control for b in msg.content
+        )
+        content.append(TextPart(text=text, cache_control=cache_control))
+    return InternalMessage(role="system", content=content, effort=effort)
+
+
+def _messages_to_internal(request: MessagesRequest) -> list[InternalMessage]:
+    messages: list[InternalMessage] = []
     for msg in request.messages:
         if msg.role == "system":
-            text = _message_system_text(msg)
-            if text:
-                # A marker on any block within this system message means "cache the
-                # prefix through this message" -- same promotion rule used for
-                # ToolResultPart above, since Converse has no way to place a
-                # cachePoint mid-message.
-                inner_cache_control = (
-                    isinstance(msg.content, list)
-                    and any(isinstance(b, TextBlock) and b.cache_control for b in msg.content)
-                )
-                parts.append(TextPart(text=text, cache_control=bool(inner_cache_control)))
-    return parts or None
+            converted = _system_message_to_internal(msg)
+            if converted is not None:
+                messages.append(converted)
+        else:
+            messages.append(InternalMessage(role=msg.role, content=_content_to_parts(msg.content)))
+    return messages
 
 
 def _tool_choice_to_internal(tool_choice: Any) -> ToolChoice | None:
@@ -360,18 +343,10 @@ def request_to_internal(request: MessagesRequest, llm_model: Any) -> InternalReq
             "Ignoring unsupported top-level request params: %s", ", ".join(sorted(request.model_extra))
         )
 
-    system = _flatten_system(request)
-
-    messages = [
-        InternalMessage(role=msg.role, content=_content_to_parts(msg.content))
-        for msg in request.messages
-        if msg.role != "system"
-    ]
-
     return InternalRequest(
         provider_model_id=llm_model.provider_model_id,
-        messages=messages,
-        system=system,
+        messages=_messages_to_internal(request),
+        system=_top_level_system(request),
         max_tokens=request.max_tokens,
         temperature=request.temperature,
         top_p=request.top_p,
@@ -381,6 +356,7 @@ def request_to_internal(request: MessagesRequest, llm_model: Any) -> InternalReq
         server_tools=_server_tools_to_internal(request.tools),
         tool_choice=_tool_choice_to_internal(request.tool_choice),
         thinking=_thinking_to_internal(request.thinking),
+        effort=_effort(request.output_config, "request"),
         safeguards=request.safeguards or [],
     )
 

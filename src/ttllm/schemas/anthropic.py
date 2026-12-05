@@ -288,10 +288,14 @@ ToolChoice = ToolChoiceAuto | ToolChoiceAny | ToolChoiceTool | ToolChoiceNone
 
 class Message(BaseModel):
     # "system" is accepted mid-array for Anthropic's mid-conversation system
-    # messages (beta mid-conversation-system-2026-04-07). Bedrock Converse has no
-    # inline system role, so the translator lifts these into the top-level system.
+    # messages (beta mid-conversation-system-2026-04-07). The input adapter keeps them
+    # in place; each provider decides how to send them (docs/content-mapping.md).
     role: Literal["user", "assistant", "system"]
     content: str | list[ContentBlock]
+    # Per-message effort change on a ``role="system"`` message (beta
+    # mid-conversation-output-config-2026-07-01): ``{"effort": ...}``, usually with empty
+    # ``content``.
+    output_config: dict[str, Any] | None = None
 
 
 class MessagesRequest(BaseModel):
@@ -317,6 +321,9 @@ class MessagesRequest(BaseModel):
     tools: list[ToolDefinition | ServerToolDefinition] | None = None
     tool_choice: ToolChoice | None = None
     thinking: dict[str, Any] | None = None
+    # ``{"effort": "low"|"medium"|"high"|"xhigh"|"max", ...}``. Only ``effort`` is
+    # forwarded; other keys (``format``, ``task_budget``) are logged as not forwarded.
+    output_config: dict[str, Any] | None = None
     service_tier: str | None = None
     # Server-side safety checks (beta dangerous-tool-use-2026-09-03), sent by Claude
     # Code in auto mode. Opaque: the entries are forwarded as-is to providers that

@@ -927,6 +927,7 @@ async def list_audit_logs(
     user_id: uuid.UUID | None = None,
     model_id: uuid.UUID | None = None,
     request_id: uuid.UUID | None = Query(None, description="The X-Request-Id returned to the client"),
+    email: str | None = Query(None, description="User email (case-insensitive; also finds deleted users' entries)"),
     since: datetime | None = None,
     until: datetime | None = None,
     offset: int = Query(0, ge=0),
@@ -935,6 +936,7 @@ async def list_audit_logs(
     logs, total = await audit_service.get_audit_logs(
         db,
         user_id=user_id,
+        user_email=email,
         model_id=model_id,
         request_id=request_id,
         since=since,

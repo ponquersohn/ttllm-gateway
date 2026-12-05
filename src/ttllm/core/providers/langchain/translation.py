@@ -41,6 +41,7 @@ from ttllm.core.model import (
     ToolChoice,
     ToolResultPart,
     ToolSpec,
+    lift_system_messages,
 )
 
 
@@ -145,10 +146,13 @@ def to_langchain_messages(request: InternalRequest) -> list[BaseMessage]:
 
     msgs: list[BaseMessage] = []
 
-    if request.system:
-        msgs.append(SystemMessage(content="\n".join(p.text for p in request.system)))
+    # Emulate mid-conversation system messages by joining them into the leading system
+    # message: many OpenAI-compatible backends reject a system message after the first turn.
+    system, messages = lift_system_messages(request)
+    if system:
+        msgs.append(SystemMessage(content="\n".join(p.text for p in system)))
 
-    for msg in request.messages:
+    for msg in messages:
         if msg.role == "user":
             tool_results = [p for p in msg.content if isinstance(p, ToolResultPart)]
             if tool_results:

@@ -59,9 +59,13 @@ class TestInternalRequest:
         assert request.thinking is None
         assert request.stop_sequences == []
 
-    def test_message_role_rejects_system(self):
+    def test_message_role_accepts_system(self):
+        """Mid-conversation system messages stay in place; providers decide how to send them."""
+        assert InternalMessage(role="system", content=[TextPart(text="hi")]).role == "system"
+
+    def test_message_role_rejects_unknown(self):
         with pytest.raises(ValidationError):
-            InternalMessage(role="system", content=[TextPart(text="hi")])
+            InternalMessage(role="tool", content=[TextPart(text="hi")])
 
 
 class TestInternalChunk:

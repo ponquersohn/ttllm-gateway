@@ -398,7 +398,16 @@ ttllm usage costs --since 2026-04-01
 ```bash
 ttllm audit-logs --limit 20
 ttllm audit-logs --request-id <id>     # The X-Request-Id header a client got back
+ttllm audit-logs --preview             # add the start of each prompt
+ttllm audit-logs --email someone@example.com   # one user's requests (case-insensitive)
+ttllm audit-logs show <id>             # one request's prompt and response, as a transcript
+ttllm audit-logs show <id> --all --full   # every message, nothing truncated
+ttllm audit-logs show <id> --raw       # the stored request/response JSON
 ```
+
+`show` accepts the full request ID or the 8-character prefix from the list. Prompts and
+responses are only available when the gateway stores request bodies
+(`engine.log_request_bodies`).
 
 Rerouted requests show the model the client asked for, and the rule or quota that moved them,
 under the model name.

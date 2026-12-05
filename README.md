@@ -1,6 +1,6 @@
 # TTLLM Gateway
 
-LLM gateway exposing an Anthropic-compatible API (`POST /v1/messages`), routing requests to any supported provider (Bedrock via direct boto3 Converse API, OpenAI-compatible via LangChain). Tracks tokens, costs, and maintains audit trails. Supports user management with per-user model access control.
+LLM gateway exposing an Anthropic-compatible API (`POST /v1/messages`), routing requests to any supported provider (Bedrock via direct boto3 — InvokeModel for Claude models, Converse for the rest — and OpenAI-compatible via LangChain). Tracks tokens, costs, and maintains audit trails. Supports user management with per-user model access control.
 
 ## Supported Features
 
@@ -9,11 +9,13 @@ LLM gateway exposing an Anthropic-compatible API (`POST /v1/messages`), routing 
 | Text messages | Yes | Yes |
 | Multi-turn conversations | Yes | Yes |
 | System prompts | Yes | Yes |
+| Mid-conversation system messages | Yes³ | Joined into the leading system prompt |
 | Streaming (SSE) | Yes | Yes |
 | Tool use (client-defined) | Yes | Yes |
 | Image inputs (base64) | Yes | Yes (including inside tool results) |
 | Document inputs (PDF) | Yes | No — 400 `invalid_request_error`¹ |
 | Extended thinking | Yes | Emulated (returned as plain text)¹ |
+| Effort (`output_config.effort`, incl. per-message changes) | Yes⁴ | Dropped |
 | Token tracking & cost | Yes | Yes |
 | Cache token reporting | Yes | No |
 | Server-side tools | 501 (not proxied) | 501 (not proxied) |
@@ -27,8 +29,17 @@ this used to crash) or returns an explicit 400 rather than silently dropping it 
 inputs, since the model would otherwise answer as if it had read an attachment it never
 saw). See `docs/content-mapping.md` for the full per-content-type policy.
 
-² Forwarded through Converse. Results are rekeyed to Converse's tool-use ids by position,
-because Converse rewrites the ids. See "Safeguards" in `docs/content-mapping.md`.
+² Forwarded natively through InvokeModel (Claude models, by default). On Converse, results
+are rekeyed to Converse's tool-use ids by position, because Converse rewrites the ids. See
+"Safeguards" in `docs/content-mapping.md`.
+
+³ Kept in place through InvokeModel, so adding one doesn't invalidate the prompt cache. On
+Converse (non-Claude models, or `api: converse`) they're appended to the top-level system
+prompt, which changes the cached prefix. See "Bedrock Model Config" below.
+
+⁴ InvokeModel forwards it natively, including Claude Code's per-message effort changes (kept
+in place, so they don't invalidate the cache). Converse sends the effort that applies to the
+current reply at request level.
 
 ### Architecture Note
 
@@ -36,9 +47,11 @@ Requests cross a provider-agnostic internal representation (`core/model.py`) rat
 being translated directly between wire formats: the Anthropic input adapter
 (`core/adapters/anthropic.py`) converts wire JSON to/from the internal representation once,
 and each provider translates the internal representation to/from its own wire format.
-Bedrock requests are handled via direct boto3 `converse()` / `converse_stream()` calls
-against that internal representation — no LangChain involved, which keeps latency low and
-enables native support for extended thinking, document inputs, and cache token reporting.
+Bedrock requests are handled via direct boto3 calls against that internal representation —
+no LangChain involved, which keeps latency low and enables native support for extended
+thinking, document inputs, and cache token reporting. Claude models use `invoke_model()` /
+`invoke_model_with_response_stream()` with the native Anthropic body, so nothing a Claude
+client sends has to be rewritten; other models use `converse()` / `converse_stream()`.
 OpenAI-compatible providers (Ollama, vLLM, etc.) translate the same internal representation
 to/from LangChain messages. Both providers stream through one shared Anthropic SSE encoder
 (`core/adapters/anthropic_stream.py`), so the wire protocol is implemented exactly once
@@ -155,7 +168,7 @@ dev:
     base_url: "http://localhost:8000"
     listen_port: 8000
     cors_origins: ["*"]
-    log_request_bodies: false
+    log_request_bodies: false            # store prompts/responses (view with `ttllm audit-logs show`)
     rules_cache_ttl_seconds: 30          # how long each worker caches active rules before reloading
     quota_lock_timeout_ms: 5000          # wait for a quota bucket lock before answering 529
     quota_reservation_ttl_seconds: 900   # when an unfinished request stops counting against a quota
@@ -498,6 +511,7 @@ Bedrock models accept these keys in `config_json` (all optional):
 - `region` — AWS region; falls back to `provider.default_region`.
 - `aws_profile` — named profile, or `aws_access_key_id` / `aws_secret_access_key` / `aws_session_token` for explicit credentials (use `secret://` references for the secret values).
 - `endpoint_url` — override the Bedrock runtime endpoint. Useful for VPC interface endpoints, LocalStack, or pointing tests at a fake Bedrock server. Omit to use the AWS default endpoint for the region.
+- `api` — which Bedrock runtime API to call: `auto` (default), `invoke` or `converse`. `auto` uses **InvokeModel** (the native Anthropic Messages body) when `provider_model_id` contains `anthropic.` — Claude model ids, `us.`/`eu.`/`global.` inference profiles and their ARNs — and **Converse** for everything else. InvokeModel keeps mid-conversation system messages in place (so they don't invalidate the prompt cache), replays redacted thinking, and returns `safeguard_results` keyed by native tool-use ids. Set `invoke` explicitly for an application inference profile ARN, which doesn't name its model. **Upgrade note:** existing Claude models switch from Converse to InvokeModel under `auto`; set `"api": "converse"` to keep the old path. The audit row's `provider_metadata.api` records which API served each request.
 
 ```bash
 ttllm models create \
@@ -531,8 +545,11 @@ ttllm secrets list|show|create|update|delete
 ttllm usage summary|costs [--user] [--email] [--model] [--since] [--until]
 ttllm usage by-user [--limit] [--since] [--until]   # usage per user, highest cost first
 ttllm reports generate [--user] [--since] [--until] [--format pdf|html] [-o file]  # preview
-ttllm audit-logs [--user] [--model] [--request-id] [--limit]
+ttllm audit-logs [--user] [--email] [--model] [--request-id] [--limit] [--preview]
+ttllm audit-logs show <request-id> [--all] [--last N] [--full] [--raw]
 ```
+
+`ttllm audit-logs show` displays one request: its metadata (user, model, reroutes, quota override, tokens, cost, latency, client), then the prompt and the model's response as a transcript. The transcript has the system prompt, tool names, messages with text, thinking, tool calls and tool results, and media as placeholders. It takes the full request ID (the `X-Request-Id` a client got back) or the 8-character prefix the list shows (matched against the latest 200 entries). By default it shows the last 4 messages and truncates long blocks: `--all` / `--last N` show more, `--full` turns off truncation, and `--raw` prints the stored JSON. `--preview` on the list adds the start of each prompt. Prompts and responses are only stored when `engine.log_request_bodies` is `true`. Viewing them requires `audit.view`.
 
 Every command accepts `--json` for machine-readable output instead of formatted tables/text — including mutations (`create`/`update`/`delete`/`assign`/...). Commands that create or update a resource emit the resource object; delete/revoke commands (which return HTTP 204) emit a small status object such as `{"status": "deleted", "id": "..."}`.
 
@@ -678,7 +695,8 @@ expectations later in the same process.
 ### Integration tests
 
 End-to-end tests run the real gateway + PostgreSQL + a fake Bedrock server (which speaks the
-actual boto3 `converse` / `converse_stream` wire protocol, including AWS event-stream framing)
+actual boto3 `converse` / `converse_stream` / `invoke_model` / `invoke_model_with_response_stream`
+wire protocol, including AWS event-stream framing)
 via docker-compose, then exercise the full flow: create user → create model → assign → mint
 token → `POST /v1/messages` (streaming and non-streaming).
 

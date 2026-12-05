@@ -72,15 +72,12 @@ def _unique(prefix: str) -> str:
     return f"{prefix}-{os.getpid()}-{time.monotonic_ns()}"
 
 
-@pytest.fixture(scope="session")
-def bedrock_model(client: httpx.Client, admin_headers: dict[str, str]) -> dict:
-    """Create a Bedrock model pointed at the fake Bedrock server."""
-    name = _unique("it-model")
+def _create_bedrock_model(client: httpx.Client, admin_headers: dict[str, str], prefix: str, **config) -> dict:
     resp = client.post(
         "/admin/models",
         headers=admin_headers,
         json={
-            "name": name,
+            "name": _unique(prefix),
             "provider": "bedrock",
             "provider_model_id": "anthropic.claude-sonnet-4-20250514-v1:0",
             "config_json": {
@@ -88,6 +85,7 @@ def bedrock_model(client: httpx.Client, admin_headers: dict[str, str]) -> dict:
                 "endpoint_url": FAKE_BEDROCK_URL,
                 "aws_access_key_id": "test",
                 "aws_secret_access_key": "test",
+                **config,
             },
             "input_cost_per_1k": "0.003",
             "output_cost_per_1k": "0.015",
@@ -98,7 +96,21 @@ def bedrock_model(client: httpx.Client, admin_headers: dict[str, str]) -> dict:
 
 
 @pytest.fixture(scope="session")
-def gateway_user_token(client: httpx.Client, admin_headers: dict[str, str], bedrock_model: dict) -> str:
+def bedrock_model(client: httpx.Client, admin_headers: dict[str, str]) -> dict:
+    """A Bedrock Claude model pinned to the Converse API, pointed at the fake Bedrock server."""
+    return _create_bedrock_model(client, admin_headers, "it-model", api="converse")
+
+
+@pytest.fixture(scope="session")
+def bedrock_invoke_model(client: httpx.Client, admin_headers: dict[str, str]) -> dict:
+    """The same Claude model with the default ``api: auto``, so it goes through InvokeModel."""
+    return _create_bedrock_model(client, admin_headers, "it-invoke-model")
+
+
+@pytest.fixture(scope="session")
+def gateway_user_token(
+    client: httpx.Client, admin_headers: dict[str, str], bedrock_model: dict, bedrock_invoke_model: dict
+) -> str:
     """Create a user, assign the model, and mint a gateway (llm.invoke) token."""
     email = f"{_unique('it-user')}@example.com"
     u = client.post(
@@ -116,12 +128,13 @@ def gateway_user_token(client: httpx.Client, admin_headers: dict[str, str], bedr
     )
     assert p.status_code == 201, p.text
 
-    a = client.post(
-        f"/admin/models/{bedrock_model['id']}/assign",
-        headers=admin_headers,
-        json={"user_ids": [user_id]},
-    )
-    assert a.status_code == 201, a.text
+    for model in (bedrock_model, bedrock_invoke_model):
+        a = client.post(
+            f"/admin/models/{model['id']}/assign",
+            headers=admin_headers,
+            json={"user_ids": [user_id]},
+        )
+        assert a.status_code == 201, a.text
 
     t = client.post(
         "/admin/tokens",

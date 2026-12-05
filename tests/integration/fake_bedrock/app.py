@@ -1,8 +1,10 @@
 """A minimal fake AWS bedrock-runtime server for integration testing.
 
-Implements the two routes boto3 calls for the Converse API:
-  POST /model/{modelId}/converse         -> JSON response
-  POST /model/{modelId}/converse-stream  -> application/vnd.amazon.eventstream
+Implements the routes boto3 calls for the Converse and InvokeModel APIs:
+  POST /model/{modelId}/converse                     -> JSON response
+  POST /model/{modelId}/converse-stream              -> application/vnd.amazon.eventstream
+  POST /model/{modelId}/invoke                       -> Anthropic Messages JSON response
+  POST /model/{modelId}/invoke-with-response-stream  -> eventstream of Anthropic events
 
 Responses are deliberately dumb: it echoes the last user message back so tests can assert
 on deterministic output, and derives token counts from text length. Requests, however,
@@ -18,7 +20,7 @@ from __future__ import annotations
 from fastapi import FastAPI, Request, Response
 from fastapi.responses import JSONResponse
 
-from .eventstream_encoder import encode_converse_stream
+from .eventstream_encoder import encode_converse_stream, encode_invoke_stream
 from .validation import BedrockValidationError, validate_request
 
 app = FastAPI(title="fake-bedrock")
@@ -135,5 +137,83 @@ async def converse_stream(model_id: str, request: Request) -> Response:
     )
     return Response(
         content=payload,
+        media_type="application/vnd.amazon.eventstream",
+    )
+
+
+# --- InvokeModel (Anthropic Messages body) ---
+
+
+def _invoke_text(content) -> list[str]:
+    if isinstance(content, str):
+        return [content]
+    return [b.get("text", "") for b in content or [] if isinstance(b, dict) and b.get("type") == "text"]
+
+
+def _invoke_reply(body: dict) -> str:
+    for msg in reversed(body.get("messages", [])):
+        if msg.get("role") == "user":
+            texts = [t for t in _invoke_text(msg.get("content")) if t]
+            if texts:
+                return f"fake-bedrock echo: {texts[0]}"
+    return "fake-bedrock reply"
+
+
+def _invoke_validate(body: dict) -> str | None:
+    """The checks real Bedrock makes that the gateway could plausibly get wrong."""
+    if body.get("anthropic_version") != "bedrock-2023-05-31":
+        return "anthropic_version: must be bedrock-2023-05-31"
+    if "model" in body or "stream" in body:
+        return "model/stream: Extra inputs are not permitted"
+    betas = body.get("anthropic_beta") or []
+    for i, m in enumerate(body.get("messages", [])):
+        if "output_config" in m and "mid-conversation-output-config-2026-07-01" not in betas:
+            return f"messages.{i}.output_config: Extra inputs are not permitted"
+    return None
+
+
+def _invoke_usage(body: dict, reply: str) -> dict:
+    texts = [t for b in body.get("system") or [] for t in _invoke_text([b])]
+    texts += [t for m in body.get("messages", []) for t in _invoke_text(m.get("content"))]
+    in_tokens = max(1, sum(len(t) for t in texts) // 4)
+    blocks = list(body.get("system") or []) + list(body.get("tools") or [])
+    blocks += [b for m in body.get("messages", []) if isinstance(m.get("content"), list) for b in m["content"]]
+    cached = any(isinstance(b, dict) and "cache_control" in b for b in blocks)
+    return {
+        "input_tokens": 0 if cached else in_tokens,
+        "output_tokens": max(1, len(reply) // 4),
+        # Same stand-in as Converse: a cache marker turns the input into a cache read.
+        "cache_read_input_tokens": in_tokens if cached else 0,
+        "cache_creation_input_tokens": 0,
+    }
+
+
+def _invoke_error(message: str) -> JSONResponse:
+    return JSONResponse(status_code=400, content={"message": message},
+                        headers={"x-amzn-ErrorType": "ValidationException"})
+
+
+@app.post("/model/{model_id:path}/invoke", response_model=None)
+async def invoke(model_id: str, request: Request) -> dict | JSONResponse:
+    body = await request.json()
+    if error := _invoke_validate(body):
+        return _invoke_error(error)
+    reply = _invoke_reply(body)
+    return {
+        "id": "msg_bdrk_fake", "type": "message", "role": "assistant", "model": model_id,
+        "content": [{"type": "text", "text": reply}],
+        "stop_reason": "end_turn", "stop_sequence": None,
+        "usage": _invoke_usage(body, reply),
+    }
+
+
+@app.post("/model/{model_id:path}/invoke-with-response-stream")
+async def invoke_stream(model_id: str, request: Request) -> Response:
+    body = await request.json()
+    if error := _invoke_validate(body):
+        return _invoke_error(error)
+    reply = _invoke_reply(body)
+    return Response(
+        content=encode_invoke_stream(reply, usage=_invoke_usage(body, reply)),
         media_type="application/vnd.amazon.eventstream",
     )

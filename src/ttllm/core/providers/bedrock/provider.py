@@ -1,9 +1,17 @@
 """Bedrock provider + per-request state.
 
-``BedrockProvider`` is a stateless singleton that drives the boto3 Converse API (the heavy
-client/executor machinery lives in ``ttllm.core.providers.bedrock.converse``). ``BedrockState``
-accumulates one request's tokens, cache counts, raw usage payload and assembled content, and
-owns the Bedrock cost formula (input + output + cache read + cache write) and metadata blob.
+``BedrockProvider`` is a stateless singleton that drives one of two Bedrock runtime APIs per
+model (``config_json.api``, see ``resolve_api``):
+
+- **InvokeModel** (``invoke.py``): the native Anthropic Messages body, for Claude models.
+  Everything a Claude client sends passes through as-is, including mid-conversation system
+  messages, so the cached prefix survives them.
+- **Converse** (``converse.py``): Bedrock's model-agnostic API, for every other model.
+
+``BedrockState`` accumulates one request's tokens, cache counts, raw usage payload and
+assembled content, and owns the Bedrock cost formula (input + output + cache read + cache
+write) and metadata blob. Both APIs bill the same dimensions and report input tokens
+excluding cache tokens, so one state serves both.
 """
 
 from __future__ import annotations
@@ -13,9 +21,34 @@ import uuid
 from decimal import Decimal
 from typing import Any, AsyncIterator
 
+from ttllm.core.errors import UnsupportedContentError
 from ttllm.core.model import InternalChunk, InternalRequest, InternalResult, InternalUsage, Part, TextPart
 from ttllm.core.providers.base import BaseProvider, ProviderState
 from ttllm.core.providers.bedrock import converse as bedrock
+from ttllm.core.providers.bedrock import invoke as bedrock_invoke
+
+API_AUTO = "auto"
+API_INVOKE = "invoke"
+API_CONVERSE = "converse"
+_APIS = (API_AUTO, API_INVOKE, API_CONVERSE)
+
+
+def resolve_api(llm_model: Any) -> str:
+    """``invoke`` or ``converse`` for this model, from ``config_json.api`` (default ``auto``).
+
+    ``auto`` picks InvokeModel for Anthropic models: their ids (``anthropic.claude-*``,
+    ``us.anthropic.claude-*`` inference profiles, foundation-model and inference-profile
+    ARNs) all contain ``anthropic.``. An application inference profile ARN doesn't name the
+    model, so it falls back to Converse unless ``api`` is set explicitly.
+    """
+    api = (llm_model.config_json or {}).get("api", API_AUTO)
+    if api not in _APIS:
+        raise UnsupportedContentError(
+            f"Model config 'api' must be one of {', '.join(_APIS)}; got {api!r}."
+        )
+    if api == API_AUTO:
+        return API_INVOKE if "anthropic." in (llm_model.provider_model_id or "") else API_CONVERSE
+    return api
 
 
 def _cost(tokens: int, rate: Any) -> Decimal:
@@ -30,11 +63,12 @@ def _cache_rate(model: Any, attr: str) -> Any:
 
 
 class BedrockState(ProviderState):
-    """Per-request accumulator for a Bedrock Converse exchange."""
+    """Per-request accumulator for a Bedrock exchange (either API)."""
 
-    def __init__(self, llm_model: Any, request_id: uuid.UUID):
+    def __init__(self, llm_model: Any, request_id: uuid.UUID, api: str = API_CONVERSE):
         self.llm_model = llm_model
         self.request_id = request_id
+        self.api = api
         self.input_tokens = 0
         self.output_tokens = 0
         self.cache_read_tokens = 0
@@ -64,13 +98,14 @@ class BedrockState(ProviderState):
         return sum(self._cost_components().values(), Decimal("0"))
 
     def get_total_tokens(self) -> int:
-        # Converse reports inputTokens separately from cache read/write tokens.
+        # Both APIs report input tokens separately from cache read/write tokens.
         return self.input_tokens + self.output_tokens + self.cache_read_tokens + self.cache_write_tokens
 
     def get_metadata(self) -> dict[str, Any]:
         components = self._cost_components()
         return {
             "provider": "bedrock",
+            "api": self.api,
             "raw": self.raw_usage,
             "stop_reason": self.stop_reason,
             "latency_ms": self.latency_ms,
@@ -105,19 +140,25 @@ class BedrockState(ProviderState):
 
 
 class BedrockProvider(BaseProvider):
-    """Stateless singleton driving the Bedrock Converse API."""
+    """Stateless singleton driving Bedrock InvokeModel or Converse, per model."""
 
     async def invoke(
         self, request: InternalRequest, llm_model: Any, request_id: uuid.UUID
     ) -> BedrockState:
-        state = BedrockState(llm_model, request_id)
-        raw = await bedrock._converse_raw(request, llm_model)
-        result = bedrock.parse_converse_response(raw)
+        api = resolve_api(llm_model)
+        state = BedrockState(llm_model, request_id, api)
+        if api == API_INVOKE:
+            raw = await bedrock_invoke.invoke_raw(request, llm_model)
+            result = bedrock_invoke.parse_invoke_response(raw)
+            state.raw_usage = raw.get("usage", {})
+        else:
+            raw = await bedrock._converse_raw(request, llm_model)
+            result = bedrock.parse_converse_response(raw)
+            state.raw_usage = raw.get("usage", {})
         state.input_tokens = result.usage.input_tokens
         state.output_tokens = result.usage.output_tokens
         state.cache_read_tokens = result.usage.cache_read_tokens
         state.cache_write_tokens = result.usage.cache_write_tokens
-        state.raw_usage = raw.get("usage", {})
         state.stop_reason = result.stop_reason
         state.content_parts = list(result.content)
         state.safeguard_results = result.safeguard_results
@@ -127,13 +168,13 @@ class BedrockProvider(BaseProvider):
     def stream(
         self, request: InternalRequest, llm_model: Any, request_id: uuid.UUID
     ) -> tuple[BedrockState, AsyncIterator[InternalChunk]]:
-        state = BedrockState(llm_model, request_id)
+        api = resolve_api(llm_model)
+        state = BedrockState(llm_model, request_id, api)
+        stream_chunks = bedrock_invoke.stream_invoke_chunks if api == API_INVOKE else bedrock.stream_converse_chunks
 
         async def _gen() -> AsyncIterator[InternalChunk]:
             try:
-                async for chunk in bedrock.stream_converse_chunks(
-                    request, llm_model, request_id, state=state
-                ):
+                async for chunk in stream_chunks(request, llm_model, request_id, state=state):
                     yield chunk
             finally:
                 state.mark_finished()
