@@ -47,7 +47,9 @@ ttllm usage summary|costs [--user] [--email] [--model] [--since] [--until]
 ttllm usage by-user [--limit] [--since] [--until]
 ttllm audit-logs [--user] [--email] [--model] [--request-id] [--limit] [--preview]
 ttllm audit-logs show <request-id> [--all] [--last N] [--full] [--raw]   # prompt + response transcript
-ttllm run claude [claude args...]       # Claude Code via the gateway, temp token revoked on exit
+ttllm harness run claude|freehand [args...]   # agent harness via the gateway, temp token revoked on exit
+ttllm harness configure|unconfigure|status <name>  # persistent setup in the harness's own config (reversible)
+ttllm harness list
 ```
 
 ## Configuration
@@ -103,7 +105,7 @@ src/ttllm/
 ├── services/          # DB operations (user, auth, device_auth, group, model, audit, usage, rules, quota, quota_override)
 ├── api/               # FastAPI (app.py, deps.py, auth.py, messages.py, admin.py)
 ├── handlers/          # Lambda (mangum) + ECS (uvicorn) entrypoints
-└── cli/               # Typer CLI (main.py)
+└── cli/               # Typer CLI (main.py; harness/ = `ttllm harness`, one module per agent harness)
 ```
 
 ## Database
