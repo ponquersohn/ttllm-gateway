@@ -535,7 +535,10 @@ ttllm me models                      # List models available to you
 ttllm me tokens                      # List your active tokens
 ttllm me tokens create               # Create a token for yourself
 ttllm me tokens delete <id>          # Revoke one of your tokens
-ttllm run claude [claude args...]    # Run Claude Code via the gateway with a temporary token
+ttllm harness run claude|freehand [args...]   # Run an agent harness via the gateway with a temporary token
+ttllm harness configure claude|freehand       # Point the harness's own config at the gateway
+ttllm harness unconfigure|status <name>       # Undo configure / show what it set up
+ttllm harness list                            # Supported harnesses: installed, configured, token expiry
 ttllm users list|show|create|update|delete
 ttllm users deactivate|activate <user> # Block/unblock a user (all tokens rejected, login refused)
 ttllm models list|show|create|update|delete|assign|unassign
@@ -557,23 +560,73 @@ Every command accepts `--json` for machine-readable output instead of formatted 
 
 `ttllm usage summary` and `costs` can scope to a single user by `--user <id>` or `--email <email>` (the email is resolved server-side; an unknown email returns 404). `ttllm usage by-user` lists usage and cost grouped per user, ordered by total cost descending; pass `--limit N` for the top N spenders.
 
-### Running Claude Code through the gateway
+### Running agent harnesses through the gateway
+
+`ttllm harness` points local agent harnesses at the gateway using your `ttllm login` session. Supported harnesses: `claude` ([Claude Code](https://docs.anthropic.com/en/docs/claude-code)) and `freehand` ([Freehand](https://github.com/microsoft/FreeHand), `pip install freehand-ai`). Every harness has two modes:
+
+- `ttllm harness run <name>`: one launch with a temporary token. Your own config is untouched.
+- `ttllm harness configure <name>`: edits the harness's own config, so launching it directly uses the gateway. `ttllm harness unconfigure <name>` undoes it.
+
+Model names must match gateway model names (see [Model Name Matching](#model-name-matching)).
+
+#### `run`
 
 ```bash
-ttllm run claude                          # interactive Claude Code session via the gateway
-ttllm run claude -p "explain this repo"   # any claude arguments are passed through
-ttllm run claude --ttl-days 2 --small-model <gateway-model> --keep-env CLAUDE_CONFIG_DIR -- --help
+ttllm harness run claude                          # interactive Claude Code session via the gateway
+ttllm harness run claude -p "explain this repo"   # any claude arguments are passed through
+ttllm harness run claude --ttl-days 2 --small-model <gateway-model> --keep-env CLAUDE_CONFIG_DIR -- --help
+ttllm harness run freehand --model claude-opus-5-5 -p "list the TODOs"
 ```
 
-`ttllm run claude` uses your login session to mint a temporary `llm.invoke` token (`POST /me/tokens`, label `ttllm run claude@<host>`, default lifetime 1 day). It then launches `claude` as a child process and revokes the token (`DELETE /me/tokens/{id}`) when Claude exits. If the revoke fails, it prints the token id so you can run `ttllm me tokens delete <id>`. If the CLI is killed outright, the TTL is the fallback.
+`run` mints a temporary `llm.invoke` token (`POST /me/tokens`, label `ttllm harness <name>@<host>`, default lifetime 1 day). It launches the harness as a child process and revokes the token (`DELETE /me/tokens/{id}`) when the child exits. If the revoke fails, it prints the token id so you can run `ttllm me tokens delete <id>`. If the CLI is killed outright, the TTL is the fallback.
 
-The child process gets a scrubbed environment:
+Shared options:
+- `--ttl-days`: lifetime of the temporary token.
+- `--keep-env VAR` (repeatable): keep a variable that would otherwise be stripped.
+- `--bin PATH`: the harness executable.
 
-- Every `ANTHROPIC_*` and `CLAUDE*` variable, plus `AWS_BEARER_TOKEN_BEDROCK`, is removed so a stray API key or `CLAUDE_CODE_USE_BEDROCK` can't bypass the gateway. To keep a specific one, pass `--keep-env VAR` (repeatable).
+These options must come before the first positional harness argument. Put `--` before harness flags that would otherwise be read by ttllm, such as `--help`.
+
+**Claude Code** gets a scrubbed environment:
+- Every `ANTHROPIC_*` and `CLAUDE*` variable, plus `AWS_BEARER_TOKEN_BEDROCK`, is removed so a stray API key or `CLAUDE_CODE_USE_BEDROCK` can't bypass the gateway.
 - `ANTHROPIC_BASE_URL` is set to `<gateway>/anthropic`.
-- `ANTHROPIC_AUTH_TOKEN` is set to the temporary token. It is sent as `Authorization: Bearer`; the gateway doesn't accept `x-api-key`, so `ANTHROPIC_API_KEY` isn't used.
+- `ANTHROPIC_AUTH_TOKEN` is set to the token. It is sent as `Authorization: Bearer`, which the gateway accepts alongside `x-api-key` and which doesn't trigger Claude Code's "use this API key?" prompt.
 
-Claude Code's model names must match gateway model names (see [Model Name Matching](#model-name-matching)). Use claude's own `--model <name>` to pick the main model. `--small-model <name>` sets `ANTHROPIC_DEFAULT_HAIKU_MODEL` for Claude Code's background calls. The `ttllm run claude` options (`--ttl-days`, `--small-model`, `--keep-env`, `--claude-bin`) must come before the first positional claude argument. Put `--` before claude flags that would otherwise be read by ttllm, such as `--help`.
+Use claude's own `--model <name>` to pick the main model. `--small-model <name>` sets `ANTHROPIC_DEFAULT_HAIKU_MODEL` for background calls.
+
+**Freehand** runs in a throwaway `FREEHAND_HOME`, deleted on exit, so sessions from `run` don't persist. Use `configure` to keep them.
+- Your `~/.freehand/config.json` (MCP servers, hooks, ...) is copied in, then overlaid with these settings:
+  - `gateway`: `<gateway>/anthropic`, key from `TTLLM_GATEWAY_KEY`.
+  - `model` (`--model`, default `claude-opus-5-5`).
+  - `session_titles: off`.
+  - `model_catalog_url: null`.
+  - `shell_environment_policy.ignore_default_excludes: false`. This keeps `*KEY*`/`*TOKEN*`/`*SECRET*` variables, including the gateway token, out of the bash tool's environment. Freehand's own default passes them through.
+- `ANTHROPIC_*`, `OPENAI_*` and `AWS_BEARER_TOKEN_BEDROCK` are stripped.
+- Freehand picks the wire API from the model name. Only names containing `claude-` use the Anthropic Messages API; other names would go to OpenAI APIs the gateway doesn't serve, so they're rejected.
+
+Freehand has no sandbox: anything it runs can read the token. That's one reason the token is short-lived and revoked on exit.
+
+#### `configure`, `unconfigure`, `status`, `list`
+
+```bash
+ttllm harness configure claude [--scope user|project] [--model M] [--small-model M] [--yes]
+ttllm harness configure freehand [--model M] [--ttl-days 30] [--yes]
+ttllm harness status claude          # what's set, token expiry, anything overriding it (--json)
+ttllm harness list                   # all harnesses (--json)
+ttllm harness unconfigure claude
+```
+
+`configure` shows a diff of the config changes, asks for confirmation (`--yes` skips it), backs up each file it changes (`<file>.ttllm-bak-<timestamp>`), and only sets its own keys. It records each key's previous value in `~/.config/ttllm/harnesses.json`. `unconfigure` puts those keys back and leaves the rest of the file as it is now, so later edits survive, then revokes the token. Re-running `configure` rotates: it undoes the previous configuration first.
+
+- **Claude Code**:
+  - **Where it writes:** `~/.claude/settings.json` (`$CLAUDE_CONFIG_DIR` honoured), or `./.claude/settings.local.json` with `--scope project`.
+  - **What it sets:** `env.ANTHROPIC_BASE_URL`, optional `env.ANTHROPIC_MODEL` / `env.ANTHROPIC_DEFAULT_HAIKU_MODEL`, and `apiKeyHelper`.
+  - **Tokens:** no token is stored in Claude's settings. `apiKeyHelper` runs `ttllm harness token claude`, which prints a 1-day token minted from your login session. That token is cached in `~/.config/ttllm/harness-tokens.json` (0600). Before reusing it, the helper checks that the gateway still accepts it (`GET /anthropic/v1/models`). It is replaced when the gateway rejects it (revoked, user deactivated, `llm.invoke` removed) or when less than 10% of its lifetime is left. If the gateway can't be reached, the cached token is returned as is. Claude Code re-runs the helper every 5 minutes and after any 401/403. If your ttllm session expires, Claude Code's requests fail until you `ttllm login` again.
+- **Freehand**:
+  - **What it sets:** `gateway`, `model` and `model_catalog_url` in `$FREEHAND_HOME/config.json` (default `~/.freehand`).
+  - **Tokens:** Freehand can't fetch keys on demand, so a long-lived token is stored. `configure` mints it (default 30 days) and saves it via `freehand login --key-env TTLLM_GATEWAY_KEY` in Freehand's `auth.json` (0600). `status` warns when less than 3 days are left. Re-run `configure` to rotate it.
+
+`status` also warns when a variable in your shell (`ANTHROPIC_API_KEY`, `ANTHROPIC_BASE_URL`, `TTLLM_GATEWAY_KEY`, ...) overrides the configuration, or when you're logged in to a different gateway than the one configured.
 
 ### Self-Service Endpoints
 

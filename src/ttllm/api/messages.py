@@ -104,15 +104,27 @@ class _ModelProxy:
 
 async def get_anthropic_authenticated(
     x_api_key: Annotated[str | None, Header()] = None,
+    authorization: Annotated[str | None, Header()] = None,
     db: AsyncSession = Depends(get_db),
 ) -> AuthContext:
-    """Authenticate via x-api-key header (Anthropic-compatible API)."""
-    if not x_api_key:
+    """Authenticate the Anthropic-compatible API.
+
+    Accepts ``x-api-key`` (Anthropic SDKs' ``api_key``) or ``Authorization: Bearer``
+    (their ``auth_token``, e.g. Claude Code's ``ANTHROPIC_AUTH_TOKEN``); ``x-api-key``
+    wins when both are sent.
+    """
+    token = x_api_key
+    if not token and authorization and authorization.startswith("Bearer "):
+        token = authorization[7:]
+    if not token:
         raise HTTPException(
             status_code=401,
-            detail={"type": "authentication_error", "message": "Missing x-api-key header"},
+            detail={
+                "type": "authentication_error",
+                "message": "Missing x-api-key or Authorization: Bearer header",
+            },
         )
-    return await _authenticate(x_api_key, db)
+    return await _authenticate(token, db)
 
 
 AnthropicUser = Annotated[AuthContext, Depends(

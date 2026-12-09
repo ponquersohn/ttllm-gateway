@@ -282,9 +282,19 @@ export ANTHROPIC_API_KEY="<your-gateway-token>"
 export ANTHROPIC_BASE_URL="https://gateway.example.com/anthropic"
 ```
 
-## 8. Use with Claude Code
+## 8. Use with Claude Code and other agent harnesses
 
-[Claude Code](https://docs.anthropic.com/en/docs/claude-code) can be pointed at the TTLLM gateway:
+The quickest way is `ttllm harness`, which uses your `ttllm login` session, so you never handle a token yourself:
+
+```bash
+ttllm harness run claude                     # one session, temporary token revoked on exit
+ttllm harness configure claude               # make plain `claude` use the gateway (undo: ttllm harness unconfigure claude)
+ttllm harness run freehand --model <claude-model>   # Microsoft's Freehand harness, same idea
+```
+
+See the README's "Running agent harnesses through the gateway" for every option.
+
+To set Claude Code up by hand instead:
 
 ```bash
 export ANTHROPIC_API_KEY="<your-gateway-token>"
@@ -435,7 +445,7 @@ This revokes your refresh token on the server and removes the local session file
 | Error | Cause | Fix |
 |---|---|---|
 | `Not logged in` | No session or expired | Run `ttllm login` |
-| `Missing x-api-key header` | No token in API request | Add `x-api-key` header or set `TTLLM_TOKEN` |
+| `Missing x-api-key or Authorization: Bearer header` | No token in API request | Add an `x-api-key` (or `Authorization: Bearer`) header, or set `TTLLM_TOKEN` |
 | `Model 'X' is not available` | No access to that model | Ask your admin to assign the model to your user or group |
 | `Could not connect` | Wrong URL or gateway down | Check `TTLLM_URL` and verify the gateway is running |
 | `Request timed out` | Slow response from LLM provider | Try again or use a faster model |
